@@ -11,8 +11,11 @@ Features:
 - Subscribes to camera image and camera info topics
 - Loads and prints camera intrinsic/extrinsic parameters
 - Uses CLAHE for brightness normalization
-- Publishes detected cube positions as PoseArray messages
+- Publishes detected cube positions as PoseArray messages; `/vision/buttons_info` JSON includes
+  `lit_state` ("ON"|"OFF"|"UNKNOWN") alongside `cls` and `base_pose` when button brightness is enabled
 - Supports visualization with OpenCV window
+- Optional: elevator-style ring brightness on each detection (lit/unlit), color image only;
+  default on; pass analyze_button_brightness:=false to disable (works with depth_mode e.g. RealSense D405).
 
 Usage:
 1. Start the robot and camera:
@@ -27,7 +30,9 @@ Date: 2026-01
 """
 
 import os
+import sys
 import json
+from typing import Any, Dict, List, Optional
 import yaml
 import numpy as np
 import cv2
@@ -104,6 +109,10 @@ class CubeDetector(Node):
         
         # A4 paper plane detection
         self.a4_plane = None  # (normal, point, corners)
+
+        # Optional per-button ring brightness (lit/unlit) temporal smoothing
+        self._brightness_state: Dict[Any, Dict[str, Any]] = {}
+        self._brightness_frame_idx = 0
         
         # QoS profile for image topics
         qos_profile = QoSProfile(
@@ -141,6 +150,15 @@ class CubeDetector(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.tf_ready = False
+        self._imshow_warned = False
+
+        # Headless SSH: imshow will fail or hang without a display
+        if self.show_image and not os.environ.get('DISPLAY', '').strip():
+            self.get_logger().warn(
+                'show_image=true but DISPLAY is unset (e.g. plain SSH). Forcing show_image=false; '
+                'use SSH -X, export DISPLAY=:0 on local desktop, or subscribe to /vision/detection_image.'
+            )
+            self.show_image = False
         
         # Print startup info
         self._print_startup_info()
@@ -168,6 +186,17 @@ class CubeDetector(Node):
         
         # Calibration file
         self.declare_parameter('calibration_file', 'hand_eye_calibration_result.yaml')
+
+        # Optional: ring brightness -> lit/unlit (same idea as elevator_button SDK; uses color BGR only)
+        self.declare_parameter('analyze_button_brightness', True)
+        self.declare_parameter('button_brightness_min_ring_v', 140.0)
+        self.declare_parameter('button_brightness_min_contrast', 18.0)
+        self.declare_parameter('button_brightness_min_ratio', 1.15)
+        self.declare_parameter('button_brightness_use_yellow_mask', True)
+        self.declare_parameter('button_brightness_smooth', True)
+        self.declare_parameter('button_brightness_smooth_alpha', 0.4)
+        self.declare_parameter('button_brightness_smooth_on', 0.55)
+        self.declare_parameter('button_brightness_smooth_off', 0.45)
     
     def _get_parameters(self):
         """Get parameter values"""
@@ -188,6 +217,19 @@ class CubeDetector(Node):
         self.depth_max_m = float(self.get_parameter('depth_max_m').value)
         
         self.calibration_file = self.get_parameter('calibration_file').value
+
+        self.analyze_button_brightness = bool(self.get_parameter('analyze_button_brightness').value)
+        self.button_brightness_min_ring_v = float(self.get_parameter('button_brightness_min_ring_v').value)
+        self.button_brightness_min_contrast = float(
+            self.get_parameter('button_brightness_min_contrast').value)
+        self.button_brightness_min_ratio = float(self.get_parameter('button_brightness_min_ratio').value)
+        self.button_brightness_use_yellow_mask = bool(
+            self.get_parameter('button_brightness_use_yellow_mask').value)
+        self.button_brightness_smooth = bool(self.get_parameter('button_brightness_smooth').value)
+        self.button_brightness_smooth_alpha = float(
+            self.get_parameter('button_brightness_smooth_alpha').value)
+        self.button_brightness_smooth_on = float(self.get_parameter('button_brightness_smooth_on').value)
+        self.button_brightness_smooth_off = float(self.get_parameter('button_brightness_smooth_off').value)
         
         # Load config file if provided
         self.config = self._load_config()
@@ -300,6 +342,10 @@ class CubeDetector(Node):
         if self.depth_mode:
             self.get_logger().info(f'Depth Topic: {self.depth_topic}')
         self.get_logger().info(f'Show Image: {self.show_image}')
+        self.get_logger().info(
+            f'Button brightness (lit/unlit): {self.analyze_button_brightness} '
+            f'(set analyze_button_brightness:=false to disable)'
+        )
         self.get_logger().info('-' * 60)
         
         # Print color ranges
@@ -359,6 +405,8 @@ class CubeDetector(Node):
         try:
             # Convert ROS image to OpenCV
             cv_image = self.bridge.imgmsg_to_cv2(msg, 'bgr8')
+            # Clean copy for ring-brightness (avoids bias from boxes drawn in _detect_cubes)
+            analysis_bgr = cv_image.copy() if self.analyze_button_brightness else None
             
             # Detect A4 paper for plane estimation (if not using depth mode)
             if not self.depth_mode:
@@ -368,12 +416,20 @@ class CubeDetector(Node):
             detections = self._detect_cubes(cv_image)
             
             # Estimate 3D positions and publish
-            self._process_detections(detections, cv_image, msg.header)
+            self._process_detections(detections, cv_image, msg.header, analysis_bgr=analysis_bgr)
             
-            # Show visualization
+            # Show visualization (can raise cv2.error without DISPLAY)
             if self.show_image:
-                cv2.imshow('Cube Detection', cv_image)
-                cv2.waitKey(1)
+                try:
+                    cv2.imshow('Cube Detection', cv_image)
+                    cv2.waitKey(1)
+                except cv2.error as e:
+                    if not self._imshow_warned:
+                        self.get_logger().error(
+                            f'OpenCV imshow failed: {e}. Disabling show_image; use /vision/detection_image or fix DISPLAY.'
+                        )
+                        self._imshow_warned = True
+                    self.show_image = False
             
             # Publish detection image
             try:
@@ -772,8 +828,125 @@ class CubeDetector(Node):
             if self.tf_ready:
                 self.get_logger().warn(f'TF transform failed: {e}')
             return None
-    
-    def _process_detections(self, detections, image, header):
+
+    def _analyze_button_ring_brightness(
+        self,
+        frame: np.ndarray,
+        bbox: List[int],
+        *,
+        ring_inner_ratio: float = 0.55,
+        ring_outer_ratio: float = 0.95,
+        center_ratio: float = 0.35,
+        min_ring_v: float = 140.0,
+        min_contrast: float = 18.0,
+        min_ratio: float = 1.15,
+        blur_ksize: int = 3,
+        use_yellow_mask: bool = True,
+        yellow_h_low: int = 18,
+        yellow_h_high: int = 38,
+        yellow_s_min: int = 80,
+    ) -> Dict[str, Any]:
+        """
+        Ring vs center brightness in HSV (V) inside bbox — lit elevator button heuristic.
+        Same core logic as elevator_button.py; does not use depth.
+        """
+        h_img, w_img = frame.shape[:2]
+        x1, y1, x2, y2 = [int(v) for v in bbox]
+
+        x1 = max(0, min(w_img - 1, x1))
+        y1 = max(0, min(h_img - 1, y1))
+        x2 = max(0, min(w_img, x2))
+        y2 = max(0, min(h_img, y2))
+
+        if x2 - x1 < 12 or y2 - y1 < 12:
+            return {
+                'ring_brightness': 0.0,
+                'center_brightness': 0.0,
+                'brightness_contrast': 0.0,
+                'brightness_score': 0.0,
+                'is_lit': False,
+                'brightness_valid': False,
+            }
+
+        roi = frame[y1:y2, x1:x2]
+        hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+        v_channel = hsv[:, :, 2].astype(np.float32)
+        if blur_ksize and blur_ksize >= 3 and blur_ksize % 2 == 1:
+            v_channel = cv2.GaussianBlur(v_channel, (blur_ksize, blur_ksize), 0)
+
+        h, w = v_channel.shape[:2]
+        cy = (h - 1) / 2.0
+        cx = (w - 1) / 2.0
+        yy, xx = np.ogrid[:h, :w]
+        dist = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
+
+        base_r = min(h, w) * 0.5
+        inner_r = max(1.0, base_r * ring_inner_ratio)
+        outer_r = max(inner_r + 1.0, base_r * ring_outer_ratio)
+        center_r = max(1.0, base_r * center_ratio)
+
+        ring_mask = (dist >= inner_r) & (dist <= outer_r)
+        center_mask = dist <= center_r
+
+        if not np.any(ring_mask) or not np.any(center_mask):
+            return {
+                'ring_brightness': 0.0,
+                'center_brightness': 0.0,
+                'brightness_contrast': 0.0,
+                'brightness_score': 0.0,
+                'is_lit': False,
+                'brightness_valid': False,
+            }
+
+        ring_vals = v_channel[ring_mask]
+        center_vals = v_channel[center_mask]
+
+        if use_yellow_mask:
+            h_channel = hsv[:, :, 0]
+            s_channel = hsv[:, :, 1]
+            yellow_mask = (
+                (h_channel >= yellow_h_low)
+                & (h_channel <= yellow_h_high)
+                & (s_channel >= yellow_s_min)
+            )
+            ring_yellow = ring_mask & yellow_mask
+            center_yellow = center_mask & yellow_mask
+
+            if ring_yellow.any() and center_yellow.any():
+                ring_vals = v_channel[ring_yellow]
+                center_vals = v_channel[center_yellow]
+
+        ring_mean = float(ring_vals.mean())
+        center_mean = float(center_vals.mean())
+        ring_median = float(np.median(ring_vals))
+        center_median = float(np.median(center_vals))
+
+        contrast = ring_mean - center_mean
+        contrast_med = ring_median - center_median
+        ratio = ring_mean / max(1.0, center_mean)
+
+        ring_term = max(0.0, min(1.0, (ring_mean - min_ring_v) / 80.0))
+        contrast_term = max(0.0, min(1.0, (contrast - min_contrast) / 40.0))
+        ratio_term = max(0.0, min(1.0, (ratio - min_ratio) / 0.5))
+
+        score = 0.45 * ring_term + 0.35 * contrast_term + 0.20 * ratio_term
+        is_lit = bool(
+            ring_mean >= min_ring_v
+            and (contrast >= min_contrast or contrast_med >= min_contrast * 0.8)
+            and ratio >= min_ratio
+        )
+
+        return {
+            'ring_brightness': round(ring_mean, 2),
+            'center_brightness': round(center_mean, 2),
+            'brightness_contrast': round(contrast, 2),
+            'brightness_ratio': round(ratio, 3),
+            'brightness_score': round(score, 3),
+            'is_lit': is_lit,
+            'brightness_valid': True,
+        }
+
+    def _process_detections(self, detections, image, header, analysis_bgr: Optional[np.ndarray] = None):
         """Process detections, transform to base frame, and publish pose arrays"""
         # Unified PoseArray in BASE frame
         poses_all = PoseArray()
@@ -785,10 +958,52 @@ class CubeDetector(Node):
         
         # Check TF availability once
         tf_available = self.tf_ready or self._check_tf_available()
-        
+
+        if self.analyze_button_brightness and analysis_bgr is not None:
+            self._brightness_frame_idx += 1
+
         for _, dets in detections.items():
             for det in dets:
                 cx, cy = det['center_px']
+
+                # Ring brightness (lit / not) on clean color frame — independent of depth_mode
+                if self.analyze_button_brightness and analysis_bgr is not None and det.get('box') is not None:
+                    bx = det['box']
+                    bbox = [int(bx[0]), int(bx[1]), int(bx[2]), int(bx[3])]
+                    bright_info = self._analyze_button_ring_brightness(
+                        analysis_bgr,
+                        bbox,
+                        min_ring_v=self.button_brightness_min_ring_v,
+                        min_contrast=self.button_brightness_min_contrast,
+                        min_ratio=self.button_brightness_min_ratio,
+                        use_yellow_mask=self.button_brightness_use_yellow_mask,
+                    )
+                    det.update(bright_info)
+                    if self.button_brightness_smooth and bright_info.get('brightness_valid', False):
+                        cls_key = str(det.get('cls', ''))
+                        key = (cls_key, int(float(cx) / 12.0), int(float(cy) / 12.0))
+                        prev = self._brightness_state.get(key)
+                        raw_score = float(det.get('brightness_score', 0.0))
+                        if prev is None:
+                            ema = raw_score
+                            is_lit = bool(det.get('is_lit', False))
+                        else:
+                            a = float(self.button_brightness_smooth_alpha)
+                            ema = a * raw_score + (1.0 - a) * float(prev.get('ema', raw_score))
+                            is_lit = bool(prev.get('is_lit', False))
+                            if ema >= float(self.button_brightness_smooth_on):
+                                is_lit = True
+                            elif ema <= float(self.button_brightness_smooth_off):
+                                is_lit = False
+                        det['brightness_score_raw'] = round(raw_score, 3)
+                        det['brightness_score'] = round(ema, 3)
+                        det['is_lit'] = is_lit
+                        self._brightness_state[key] = {
+                            'ema': ema,
+                            'is_lit': is_lit,
+                            'last_seen': self._brightness_frame_idx,
+                        }
+
                 pos_camera = self._get_3d_position(cx, cy, box=det.get('box'))
                 if pos_camera is not None:
                     pos_base = self._transform_to_base(pos_camera)
@@ -799,19 +1014,34 @@ class CubeDetector(Node):
                         pose.position.z = float(pos_base[2])
                         pose.orientation.w = 1.0
                         poses_all.poses.append(pose)
-                        # Collect info for this detection
-                        info_items.append({
-                            'cls': det.get('cls', ''),
-                            'conf': float(det.get('conf', 0.0)),
-                            'center_px': {'x': float(cx), 'y': float(cy)},
-                            'box': {'x1': int(det.get('box', (0, 0, 0, 0))[0]),
-                                    'y1': int(det.get('box', (0, 0, 0, 0))[1]),
-                                    'x2': int(det.get('box', (0, 0, 0, 0))[2]),
-                                    'y2': int(det.get('box', (0, 0, 0, 0))[3])},
-                            'base_pose': {'x': float(pos_base[0]),
-                                          'y': float(pos_base[1]),
-                                          'z': float(pos_base[2])}
-                        })
+                        item: Dict[str, Any] = {'cls': det.get('cls', '')}
+                        if self.analyze_button_brightness:
+                            if 'is_lit' in det:
+                                item['lit_state'] = 'ON' if bool(det.get('is_lit')) else 'OFF'
+                            else:
+                                item['lit_state'] = 'UNKNOWN'
+                        item['conf'] = float(det.get('conf', 0.0))
+                        item['center_px'] = {'x': float(cx), 'y': float(cy)}
+                        item['box'] = {
+                            'x1': int(det.get('box', (0, 0, 0, 0))[0]),
+                            'y1': int(det.get('box', (0, 0, 0, 0))[1]),
+                            'x2': int(det.get('box', (0, 0, 0, 0))[2]),
+                            'y2': int(det.get('box', (0, 0, 0, 0))[3]),
+                        }
+                        item['base_pose'] = {
+                            'x': float(pos_base[0]),
+                            'y': float(pos_base[1]),
+                            'z': float(pos_base[2]),
+                        }
+                        if self.analyze_button_brightness:
+                            for k in (
+                                'is_lit', 'brightness_score', 'brightness_score_raw',
+                                'brightness_valid', 'ring_brightness', 'center_brightness',
+                                'brightness_contrast', 'brightness_ratio',
+                            ):
+                                if k in det:
+                                    item[k] = det[k]
+                        info_items.append(item)
                         cv2.putText(image, 
                                    f'base: {pos_base[0]:.3f},{pos_base[1]:.3f},{pos_base[2]:.3f}',
                                    (int(cx) + 10, int(cy) + 20),
@@ -821,6 +1051,29 @@ class CubeDetector(Node):
                                    f'cam: {pos_camera[0]:.3f},{pos_camera[1]:.3f},{pos_camera[2]:.3f}',
                                    (int(cx) + 10, int(cy) + 20),
                                    cv2.FONT_HERSHEY_SIMPLEX, 0.4, (128, 128, 255), 1)
+                if self.analyze_button_brightness and 'is_lit' in det:
+                    lit_txt = 'ON' if det.get('is_lit') else 'OFF'
+                    sc = float(det.get('brightness_score', 0.0))
+                    cv2.putText(
+                        image,
+                        f'{lit_txt} ({sc:.2f})',
+                        (int(cx) + 10, int(cy) + 36),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.4,
+                        (0, 255, 0) if det.get('is_lit') else (128, 128, 128),
+                        1,
+                    )
+
+        if (
+            self.analyze_button_brightness
+            and self.button_brightness_smooth
+            and self._brightness_state
+        ):
+            expire_before = self._brightness_frame_idx - 30
+            for k in [
+                kk for kk, v in self._brightness_state.items()
+                if v.get('last_seen', 0) < expire_before
+            ]:
+                self._brightness_state.pop(k, None)
         
         # Display mode and TF status on image
         mode_text = f"MODE: {'DEPTH' if self.depth_mode else 'A4_PLANE'}"
@@ -880,12 +1133,49 @@ class CubeDetector(Node):
             cv2.destroyAllWindows()
 
 
+def _sanitize_argv_for_rclpy(argv):
+    """
+    Strip launch-arg leaks (e.g. depth_mode:=true) before rclpy.init.
+
+    ros2 launch sometimes forwards KEY:=VALUE to every node; rcl treats them as
+    remaps (deprecated form) and may warn or abort. Valid remaps look like
+    /old_topic:=/new_topic or __node:=my_node.
+    """
+    if not argv:
+        return argv
+    out = [argv[0]]
+    i = 1
+    while i < len(argv):
+        a = argv[i]
+        if a == '--ros-args':
+            out.extend(argv[i:])
+            break
+        if ':=' in a and not a.startswith('-'):
+            key, _, _ = a.partition(':=')
+            if key.startswith('/') or key.startswith('__'):
+                out.append(a)
+        else:
+            out.append(a)
+        i += 1
+    return out
+
+
 def main(args=None):
     """Main function"""
-    rclpy.init(args=args)
-    
-    node = CubeDetector()
-    
+    argv = list(sys.argv if args is None else args)
+    argv = _sanitize_argv_for_rclpy(argv)
+    rclpy.init(args=argv)
+    print('[cube_detection] rclpy initialized, creating node...', flush=True)
+
+    try:
+        node = CubeDetector()
+    except Exception:
+        print('[cube_detection] Failed to create CubeDetector node:', file=sys.stderr)
+        import traceback
+        traceback.print_exc()
+        rclpy.shutdown()
+        sys.exit(1)
+
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -898,3 +1188,4 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+
