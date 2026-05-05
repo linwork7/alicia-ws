@@ -88,8 +88,17 @@ def load_calibration_and_create_nodes(context, *args, **kwargs):
     color_topic = LaunchConfiguration('color_topic').perform(context)
     color_info_topic = LaunchConfiguration('color_info_topic').perform(context)
     depth_topic = LaunchConfiguration('depth_topic').perform(context)
+    depth_info_topic = LaunchConfiguration('depth_info_topic').perform(context)
     base_frame = LaunchConfiguration('base_frame').perform(context)
-    
+    analyze_button_brightness = LaunchConfiguration('analyze_button_brightness').perform(context)
+    use_yolo = LaunchConfiguration('use_yolo').perform(context)
+    yolo_weights = LaunchConfiguration('yolo_weights').perform(context)
+    camera_frame = LaunchConfiguration('camera_frame').perform(context)
+    try:
+        depth_window_radius_px = int(LaunchConfiguration('depth_window_radius_px').perform(context))
+    except ValueError:
+        depth_window_radius_px = 4
+
     # Find calibration file
     calibration_path = calibration_file
     if not os.path.isabs(calibration_path):
@@ -181,21 +190,26 @@ def load_calibration_and_create_nodes(context, *args, **kwargs):
         package='alicia_d_cube_sort',
         executable='cube_detection.py',
         name='cube_detector',
-        output='screen',
+        output='both',
+        emulate_tty=True,
+        additional_env={'PYTHONUNBUFFERED': '1'},
         parameters=[{
             'config_file': config_file,
             'depth_mode': depth_mode.lower() == 'true',
             'show_image': show_image.lower() == 'true',
-            'camera_frame': 'camera_color_optical_frame',
+            'camera_frame': camera_frame,
             'base_frame': base_frame,
             'color_topic': color_topic,
             'color_info_topic': color_info_topic,
             'depth_topic': depth_topic,
-            # forward YOLO parameters if provided
-            'use_yolo': LaunchConfiguration('use_yolo'),
-            'yolo_weights': LaunchConfiguration('yolo_weights'),
-            'calibration_file': calibration_file
-        }]
+            'depth_info_topic': depth_info_topic,
+            'use_yolo': use_yolo.lower() == 'true',
+            'yolo_weights': yolo_weights,
+            'calibration_file': calibration_file,
+            'analyze_button_brightness': analyze_button_brightness.lower() == 'true',
+            'depth_window_radius_px': depth_window_radius_px,
+        }],
+        prefix=['taskset -c 3']
     )
     nodes.append(cube_detector_node)
     
@@ -224,12 +238,11 @@ def generate_launch_description():
         description='Show OpenCV visualization window'
     )
     
-    # 根据相机实际话题修改
-    # 若使用Gemini 335，则使用/camera/color/image_raw
-    # 若使用RealSense D405，则使用/camera/camera/color/image_rect_raw
+    # RealSense ROS2 默认常发 image_raw；image_rect_raw 需在驱动里开启校正后才可能有发布者
+    # Gemini 等可启动时覆盖为 /camera/color/image_raw
     color_topic_arg = DeclareLaunchArgument(
         'color_topic',
-        default_value='/camera/camera/color/image_rect_raw',
+        default_value='/camera/camera/color/image_raw',
         description='Color image topic'
     )
     
@@ -250,11 +263,29 @@ def generate_launch_description():
         default_value='/camera/camera/depth/image_rect_raw',
         description='Depth image topic'
     )
+
+    depth_info_topic_arg = DeclareLaunchArgument(
+        'depth_info_topic',
+        default_value='/camera/camera/depth/camera_info',
+        description='Depth camera info topic (used when depth_mode is true)'
+    )
     
     base_frame_arg = DeclareLaunchArgument(
         'base_frame',
         default_value='base_link',
         description='Robot base frame for coordinate transformation'
+    )
+
+    camera_frame_arg = DeclareLaunchArgument(
+        'camera_frame',
+        default_value='camera_color_optical_frame',
+        description='Camera optical frame for TF (lookup base_frame <- this)',
+    )
+
+    depth_window_radius_px_arg = DeclareLaunchArgument(
+        'depth_window_radius_px',
+        default_value='4',
+        description='Pixel radius for median depth sampling around detection center',
     )
     
     # YOLO integration arguments
@@ -268,6 +299,12 @@ def generate_launch_description():
         default_value='',
         description='Path to YOLO weights (.pt); if empty, defaults to ~/alicia_ws/best.pt'
     )
+
+    analyze_button_brightness_arg = DeclareLaunchArgument(
+        'analyze_button_brightness',
+        default_value='true',
+        description='Ring brightness lit/unlit on color frame (elevator-style); independent of depth_mode',
+    )
     
     return LaunchDescription([
         calibration_file_arg,
@@ -276,8 +313,14 @@ def generate_launch_description():
         color_topic_arg,
         color_info_topic_arg,
         depth_topic_arg,
+        depth_info_topic_arg,
         base_frame_arg,
+        camera_frame_arg,
+        depth_window_radius_px_arg,
         use_yolo_arg,
         yolo_weights_arg,
+        analyze_button_brightness_arg,
         OpaqueFunction(function=load_calibration_and_create_nodes)
     ])
+
+

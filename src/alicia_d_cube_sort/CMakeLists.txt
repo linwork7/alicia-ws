@@ -17,7 +17,9 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/cube_detection.py
   scripts/cube_sorting.py
-  scripts/elevator_press.py
+  scripts/elevator_floor_cnocer.py
+  scripts/move_to_base_pose.py
+  scripts/move_to_base_pose_y_align.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -34,3 +36,5 @@ install(DIRECTORY
 )
 
 ament_package()
+
+

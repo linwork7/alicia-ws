@@ -49,6 +49,7 @@ def launch_setup(context, *args, **kwargs):
             ]),
         ],
         output="screen",
+        prefix=['taskset -c 1'],
     )
     
     # Spawner for joint_state_broadcaster
@@ -57,6 +58,8 @@ def launch_setup(context, *args, **kwargs):
         executable="spawner",
         arguments=["joint_state_broadcaster", "-c", "/controller_manager"],
         output="screen",
+        prefix=['taskset -c 1'],
+
     )
     
     # Spawner for Alicia_controller (arm)
@@ -65,6 +68,8 @@ def launch_setup(context, *args, **kwargs):
         executable="spawner",
         arguments=["Alicia_controller", "-c", "/controller_manager"],
         output="screen",
+        prefix=['taskset -c 1'],
+
     )
     
     # Spawner for Gripper_controller
@@ -73,6 +78,8 @@ def launch_setup(context, *args, **kwargs):
         executable="spawner",
         arguments=["Gripper_controller", "-c", "/controller_manager"],
         output="screen",
+        prefix=['taskset -c 1'],
+
     )
     
     # Generate move_group launch (with fake_execution=false for real robot)
@@ -92,6 +99,7 @@ def launch_setup(context, *args, **kwargs):
             moveit_config.to_dict(),
             move_group_params,
         ],
+        prefix=['taskset -c 1'],
     )
     
     # RViz node
@@ -101,20 +109,21 @@ def launch_setup(context, *args, **kwargs):
         "moveit.rviz"
     ])
     
-    rviz_node = Node(
-        package="rviz2",
-        executable="rviz2",
-        name="rviz2",
-        output="log",
-        arguments=["-d", rviz_config_file],
-        parameters=[
-            moveit_config.robot_description,
-            moveit_config.robot_description_semantic,
-            moveit_config.robot_description_kinematics,
-            moveit_config.planning_pipelines,
-            moveit_config.joint_limits,
-        ],
-    )
+    # rviz_node = Node(
+    #     package="rviz2",
+    #     executable="rviz2",
+    #     name="rviz2",
+    #     output="log",
+    #     arguments=["-d", rviz_config_file],
+    #     parameters=[
+    #         moveit_config.robot_description,
+    #         moveit_config.robot_description_semantic,
+    #         moveit_config.robot_description_kinematics,
+    #         moveit_config.planning_pipelines,
+    #         moveit_config.joint_limits,
+    #     ],
+    #     prefix=['taskset -c 2'],
+    # )
     
     # Robot state publisher
     robot_state_publisher = Node(
@@ -123,6 +132,7 @@ def launch_setup(context, *args, **kwargs):
         name="robot_state_publisher",
         output="screen",
         parameters=[robot_description],
+        prefix=['taskset -c 1'],
     )
     
     # Delay arm and gripper controller spawners until joint_state_broadcaster is loaded
@@ -155,7 +165,7 @@ def launch_setup(context, *args, **kwargs):
         delay_arm_controller_spawner,
         delay_gripper_controller_spawner,
         delay_move_group,
-        rviz_node,
+        # rviz_node,
     ]
     
     return nodes_to_start
