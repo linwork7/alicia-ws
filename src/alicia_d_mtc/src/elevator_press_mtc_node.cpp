@@ -1,0 +1,677 @@
+#include "alicia_d_mtc/elevator_press_mtc_node.h"
+
+#include <moveit/planning_scene_interface/planning_scene_interface.h>
+#include <moveit/task_constructor/solvers/cartesian_path.h>
+#include <moveit/task_constructor/solvers/pipeline_planner.h>
+#include <moveit/task_constructor/stages/current_state.h>
+#include <moveit/task_constructor/stages/move_relative.h>
+#include <moveit/task_constructor/stages/move_to.h>
+
+#include <Eigen/Geometry>
+#include <geometry_msgs/msg/pose_array.hpp>
+#include <moveit_msgs/msg/collision_object.hpp>
+#include <moveit_task_constructor_msgs/action/execute_task_solution.hpp>
+#include <nlohmann/json.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
+#include <shape_msgs/msg/solid_primitive.hpp>
+#include <thread>
+using json = nlohmann::json;
+
+ElevatorPressTaskNode::ElevatorPressTaskNode(const rclcpp::NodeOptions& options)
+    : Node("elevator_press_mtc_node", options),
+      latest_button_pose_(Eigen::Affine3d::Identity()),
+      has_valid_pose_(false),
+      has_valid_task_(false),
+      is_busy_(false),
+      approval_state_(ApprovalState::WAITING) {
+  rclcpp::QoS qos(1);
+  qos.transient_local();
+  debug_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>(
+      "debug_goal_pose", qos);
+  button_marker_pub_ = this->create_publisher<visualization_msgs::msg::Marker>(
+      "button_visual_marker", 10);
+
+  std::string pose_topic, execute_topic;
+  this->get_parameter("button_pose_topic", pose_topic);
+  this->get_parameter("execute_topic", execute_topic);
+
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Listening for button poses on: " << pose_topic);
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Listening for execute trigger on: " << execute_topic);
+
+  button_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+      pose_topic, 10,
+      std::bind(&ElevatorPressTaskNode::ButtonPoseCallback, this,
+                std::placeholders::_1));
+
+  execute_sub_ = this->create_subscription<std_msgs::msg::String>(
+      execute_topic, 10,
+      std::bind(&ElevatorPressTaskNode::ExecuteCallback, this,
+                std::placeholders::_1));
+
+  // this->declare_parameter<std::string>("joint_state_topic", "/joint_states");
+  std::string joint_topic =
+      this->get_parameter("joint_state_topic").as_string();
+
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Listening for joint states on: " << joint_topic);
+
+  joint_state_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(
+      joint_topic, 10,
+      std::bind(&ElevatorPressTaskNode::JointStateCallback, this,
+                std::placeholders::_1));
+
+  // this->declare_parameter<bool>("require_human_approval", true);
+  // this->declare_parameter<std::string>("approval_service",
+  // "approve_execution");
+  std::string approval_service_topic =
+      this->get_parameter("approval_service").as_string();
+
+  approval_service_ = this->create_service<std_srvs::srv::SetBool>(
+      approval_service_topic,
+      std::bind(&ElevatorPressTaskNode::ApprovalServiceCallback, this,
+                std::placeholders::_1, std::placeholders::_2));
+
+  status_pub_ =
+      this->create_publisher<std_msgs::msg::String>("/move_to_base_status", 10);
+
+  std::string target_topic =
+      this->declare_parameter<std::string>("target_topic", "/vision/buttons");
+  std::string vision_topic = this->declare_parameter<std::string>(
+      "buttons_info_topic", "/vision/buttons_info");
+  std::string cmd_topic = this->declare_parameter<std::string>(
+      "command_topic", "/move_to_base_cmd");
+
+  targets_sub_ = this->create_subscription<geometry_msgs::msg::PoseArray>(
+      target_topic, 10,
+      std::bind(&ElevatorPressTaskNode::PoseArrayCallback, this,
+                std::placeholders::_1));
+  vision_sub_ = this->create_subscription<std_msgs::msg::String>(
+      vision_topic, 10,
+      std::bind(&ElevatorPressTaskNode::VisionInfoCallback, this,
+                std::placeholders::_1));
+  cmd_sub_ = this->create_subscription<std_msgs::msg::String>(
+      cmd_topic, 10,
+      std::bind(&ElevatorPressTaskNode::CommandCallback, this,
+                std::placeholders::_1));
+
+  status_timer_ = this->create_wall_timer(std::chrono::seconds(1), [this]() {
+    if (!is_busy_.load()) {
+      PublishStatus("ready");
+    }
+  });
+}
+
+void ElevatorPressTaskNode::ButtonPoseCallback(
+    const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+  if (is_busy_.load()) {
+    RCLCPP_WARN(this->get_logger(),
+                "Robot is executing a task. Dropping new pose.");
+    return;
+  }
+
+  Eigen::Vector3d translation(msg->pose.position.x, msg->pose.position.y,
+                              msg->pose.position.z);
+  Eigen::Quaterniond rotation(msg->pose.orientation.w, msg->pose.orientation.x,
+                              msg->pose.orientation.y, msg->pose.orientation.z);
+
+  latest_button_pose_ = Eigen::Translation3d(translation) * rotation;
+  has_valid_pose_.store(true);
+
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Received new button pose! Translation: ["
+                         << latest_button_pose_.translation().transpose()
+                         << "]. Building task...");
+
+  bool enable_button_vis = true;
+  this->get_parameter("enable_button_visualization", enable_button_vis);
+  if (enable_button_vis) {
+    VisualizeButton();
+  }
+
+  SetupTask();
+  has_valid_task_.store(true);
+
+  RCLCPP_INFO(this->get_logger(),
+              "Task built successfully. Waiting for execution trigger...");
+}
+
+void ElevatorPressTaskNode::ExecuteCallback(
+    const std_msgs::msg::String::SharedPtr msg) {
+  if (!has_valid_task_.load()) {
+    RCLCPP_WARN(this->get_logger(),
+                "No valid task prepared! Please send a button pose first.");
+    return;
+  }
+
+  if (is_busy_.load()) {
+    RCLCPP_WARN(this->get_logger(),
+                "Robot is already busy executing. Ignoring trigger.");
+    return;
+  }
+
+  RCLCPP_INFO_STREAM(this->get_logger(), "Received execute trigger: ["
+                                             << msg->data
+                                             << "]. Starting task...");
+  is_busy_.store(true);
+
+  std::thread([this]() {
+    DoTask();
+    is_busy_.store(false);
+    has_valid_task_.store(false);
+    RCLCPP_INFO(this->get_logger(), "Ready for new button poses.");
+  }).detach();
+}
+
+void ElevatorPressTaskNode::ApprovalServiceCallback(
+    const std::shared_ptr<std_srvs::srv::SetBool::Request> request,
+    std::shared_ptr<std_srvs::srv::SetBool::Response> response) {
+  if (request->data) {
+    approval_state_.store(ApprovalState::APPROVED);
+    response->success = true;
+    response->message = "Execution APPROVED. Robot is moving!";
+    RCLCPP_INFO(this->get_logger(), "Received APPROVAL from operator.");
+  } else {
+    approval_state_.store(ApprovalState::REJECTED);
+    response->success = true;
+    response->message = "Execution REJECTED. Task aborted.";
+    RCLCPP_WARN(this->get_logger(), "Received REJECTION from operator.");
+  }
+}
+
+void ElevatorPressTaskNode::JointStateCallback(
+    const sensor_msgs::msg::JointState::SharedPtr msg) {
+  std::lock_guard<std::mutex> lock(joint_mutex_);
+  for (size_t i = 0; i < msg->name.size(); ++i) {
+    current_joints_[msg->name[i]] = msg->position[i];
+  }
+}
+
+void ElevatorPressTaskNode::InitPlanners() {
+  RCLCPP_INFO(this->get_logger(),
+              "Loading Robot Model via RobotModelLoader...");
+
+  robot_model_loader::RobotModelLoader robot_model_loader(
+      this->shared_from_this(), "robot_description");
+
+  robot_model_ = robot_model_loader.getModel();
+
+  if (robot_model_ == nullptr) {
+    RCLCPP_ERROR(this->get_logger(),
+                 "Unable to construct robot model! Please check if move_group "
+                 "is providing 'robot_description'.");
+    return;
+  }
+
+  RCLCPP_INFO(this->get_logger(),
+              "Initializing MTC Solvers (This only happens once)...");
+
+  pipeline_planner_ =
+      std::make_shared<mtc::solvers::PipelinePlanner>(this->shared_from_this());
+
+  pipeline_planner_->setProperty("robot_model", robot_model_);
+
+  pipeline_planner_->setProperty("max_velocity_scaling_factor", 0.3);
+  pipeline_planner_->setProperty("max_acceleration_scaling_factor", 0.3);
+  double max_velocity =
+      this->get_parameter("cartesian_max_velocity").as_double();
+  double step_size = this->get_parameter("cartesian_step_size").as_double();
+
+  cartesian_planner_ = std::make_shared<mtc::solvers::CartesianPath>();
+  cartesian_planner_->setProperty("robot_model", robot_model_);
+  cartesian_planner_->setMaxVelocityScalingFactor(max_velocity);
+  cartesian_planner_->setStepSize(step_size);
+
+  RCLCPP_INFO(this->get_logger(), "MTC Solvers initialized successfully.");
+}
+
+void ElevatorPressTaskNode::InitStaticEnvironment() {
+  moveit::planning_interface::PlanningSceneInterface psi;
+  std::vector<moveit_msgs::msg::CollisionObject> objects;
+  const std::string world_frame =
+      this->get_parameter("world_frame").as_string();
+
+  // === 1. box ===
+  std::vector<double> box_dims =
+      this->get_parameter("front_box_dimensions").as_double_array();
+  std::vector<double> box_pos =
+      this->get_parameter("front_box_position").as_double_array();
+
+  moveit_msgs::msg::CollisionObject front_box;
+  front_box.header.frame_id = world_frame;
+  front_box.id = "static_front_box";
+
+  shape_msgs::msg::SolidPrimitive box_primitive;
+  box_primitive.type = shape_msgs::msg::SolidPrimitive::BOX;
+  box_primitive.dimensions = {box_dims[0], box_dims[1], box_dims[2]};
+
+  geometry_msgs::msg::Pose box_pose;
+  box_pose.position.x = box_pos[0];
+  box_pose.position.y = box_pos[1];
+  box_pose.position.z = box_pos[2];
+  box_pose.orientation.w = 1.0;
+
+  front_box.primitives.push_back(box_primitive);
+  front_box.primitive_poses.push_back(box_pose);
+  front_box.operation = front_box.ADD;
+  objects.push_back(front_box);
+
+  // === 2. base link stand ===
+  std::vector<double> stand_dims =
+      this->get_parameter("base_stand_dimensions").as_double_array();
+  std::vector<double> stand_pos =
+      this->get_parameter("base_stand_position").as_double_array();
+
+  moveit_msgs::msg::CollisionObject base_stand;
+  base_stand.header.frame_id = world_frame;
+  base_stand.id = "static_base_stand";
+
+  shape_msgs::msg::SolidPrimitive stand_primitive;
+  stand_primitive.type = shape_msgs::msg::SolidPrimitive::BOX;
+  stand_primitive.dimensions = {stand_dims[0], stand_dims[1], stand_dims[2]};
+
+  geometry_msgs::msg::Pose stand_pose;
+  stand_pose.position.x = stand_pos[0];
+  stand_pose.position.y = stand_pos[1];
+  stand_pose.position.z = stand_pos[2];
+  stand_pose.orientation.w = 1.0;
+
+  base_stand.primitives.push_back(stand_primitive);
+  base_stand.primitive_poses.push_back(stand_pose);
+  base_stand.operation = base_stand.ADD;
+  objects.push_back(base_stand);
+
+  psi.applyCollisionObjects(objects);
+  RCLCPP_INFO(
+      this->get_logger(),
+      "Static environment (front box & base stand) added to Planning Scene.");
+}
+
+void ElevatorPressTaskNode::VisualizeButton() {
+  if (!has_valid_pose_.load()) return;
+
+  visualization_msgs::msg::Marker marker;
+  marker.header.frame_id = "base_link";
+  marker.header.stamp = this->now();
+  marker.ns = "button";
+  marker.id = 0;
+
+  marker.type = visualization_msgs::msg::Marker::CUBE;
+  marker.action = visualization_msgs::msg::Marker::ADD;
+
+  marker.pose.position.x = latest_button_pose_.translation().x();
+  marker.pose.position.y = latest_button_pose_.translation().y();
+  marker.pose.position.z = latest_button_pose_.translation().z();
+  Eigen::Quaterniond q_btn(latest_button_pose_.linear());
+  marker.pose.orientation.w = q_btn.w();
+  marker.pose.orientation.x = q_btn.x();
+  marker.pose.orientation.y = q_btn.y();
+  marker.pose.orientation.z = q_btn.z();
+
+  marker.scale.x = 0.05;  // 厚度
+  marker.scale.y = 0.05;  // 宽
+  marker.scale.z = 0.02;  // 高
+
+  marker.color.r = 1.0f;
+  marker.color.g = 0.0f;
+  marker.color.b = 0.0f;
+  marker.color.a = 0.6f;
+
+  button_marker_pub_->publish(marker);
+  RCLCPP_INFO(this->get_logger(),
+              "Visual marker published! (No collision effect)");
+}
+
+void ElevatorPressTaskNode::SetupTask() {
+  if (!has_valid_pose_.load()) return;
+
+  task_ = mtc::Task("press_button_task");
+  task_.setRobotModel(robot_model_);
+
+  std::map<std::string, double> filtered_joints;
+  const auto& joint_names = task_.getRobotModel()
+                                ->getJointModelGroup("Alicia")
+                                ->getActiveJointModelNames();
+
+  std::lock_guard<std::mutex> lock(joint_mutex_);
+  for (const auto& name : joint_names) {
+    if (current_joints_.count(name)) {
+      filtered_joints[name] = current_joints_[name];
+    }
+  }
+
+  if (filtered_joints.empty()) {
+    RCLCPP_WARN(this->get_logger(),
+                "No joint states received yet, cannot record initial posture!");
+  }
+
+  // 1. 读取参数服务器上的配置
+  const std::string arm_group = this->get_parameter("arm_group").as_string();
+  const std::string ee_link = this->get_parameter("ee_link").as_string();
+  const std::string world_frame =
+      this->get_parameter("world_frame").as_string();
+
+  double offset_dist = this->get_parameter("approach_offset_dist").as_double();
+  double press_dist = this->get_parameter("press_distance").as_double();
+  double retreat_dist = this->get_parameter("retreat_distance").as_double();
+
+  // 2. 初始化规划器
+
+  task_.add(std::make_unique<mtc::stages::CurrentState>("Current State"));
+
+  // --- Approach ---
+  auto approach = std::make_unique<mtc::stages::MoveTo>("Approach Button",
+                                                        pipeline_planner_);
+  approach->setGroup(arm_group);
+  approach->setIKFrame(ee_link);
+
+  geometry_msgs::msg::PoseStamped target_pose;
+  target_pose.header.frame_id = world_frame;
+
+  Eigen::Vector3d button_pos = latest_button_pose_.translation();
+  button_pos.z() += 0.015;
+  // 1. 确定 EE 的 Z 轴：必须与按钮法线相反，指向墙面
+  Eigen::Vector3d panel_normal =
+      latest_button_pose_.linear() * Eigen::Vector3d::UnitZ();
+  Eigen::Vector3d z_axis = -panel_normal.normalized();
+
+  // 2. 确定辅助向量：世界坐标系的“下”方向
+  Eigen::Vector3d world_down(0.0, 0.0, -1.0);
+
+  // 3. 计算 EE 的 Y 轴 (垂直于 Z 轴和下方向)
+  Eigen::Vector3d y_axis = z_axis.cross(world_down).normalized();
+
+  Eigen::Vector3d x_axis = y_axis.cross(z_axis).normalized();
+
+  Eigen::Matrix3d rotation_matrix;
+  rotation_matrix.col(0) = x_axis;
+  rotation_matrix.col(1) = y_axis;
+  rotation_matrix.col(2) = z_axis;  // 蓝色轴 (Local Z) -> 刺向墙面
+
+  Eigen::Quaterniond dynamic_q(rotation_matrix);
+  dynamic_q.normalize();
+
+  target_pose.pose.orientation.x = dynamic_q.x();
+  target_pose.pose.orientation.y = dynamic_q.y();
+  target_pose.pose.orientation.z = dynamic_q.z();
+  target_pose.pose.orientation.w = dynamic_q.w();
+
+  target_pose.pose.position.x =
+      button_pos.x() + (panel_normal.x() * offset_dist);
+  target_pose.pose.position.y =
+      button_pos.y() + (panel_normal.y() * offset_dist);
+  target_pose.pose.position.z =
+      button_pos.z() + (panel_normal.z() * offset_dist);
+
+  target_pose.header.stamp = this->now();
+  debug_pose_pub_->publish(target_pose);
+
+  approach->setGoal(target_pose);
+  task_.add(std::move(approach));
+
+  // --- Press ---
+  auto press =
+      std::make_unique<mtc::stages::MoveRelative>("Press", cartesian_planner_);
+  press->setGroup(arm_group);
+  press->setIKFrame(ee_link);
+  geometry_msgs::msg::Vector3Stamped press_vec;
+  press_vec.header.frame_id = ee_link;
+  press_vec.vector.x = 0.0;
+  press_vec.vector.y = 0.0;
+  press_vec.vector.z = press_dist;
+  press->setDirection(press_vec);
+  task_.add(std::move(press));
+
+  // --- Retreat ---
+  auto retreat = std::make_unique<mtc::stages::MoveRelative>(
+      "Retreat", cartesian_planner_);
+  retreat->setGroup(arm_group);
+  retreat->setIKFrame(ee_link);
+  geometry_msgs::msg::Vector3Stamped retreat_vec;
+  retreat_vec.header.frame_id = ee_link;
+  retreat_vec.vector.x = 0.0;
+  retreat_vec.vector.y = 0.0;
+  retreat_vec.vector.z = retreat_dist;
+  retreat->setDirection(retreat_vec);
+  task_.add(std::move(retreat));
+
+  // return to initial
+  if (!filtered_joints.empty()) {
+    auto return_to_initial = std::make_unique<mtc::stages::MoveTo>(
+        "Return to Initial Posture", pipeline_planner_);
+    return_to_initial->setGroup(arm_group);
+    return_to_initial->setGoal(filtered_joints);
+    task_.add(std::move(return_to_initial));
+  }
+}
+
+void ElevatorPressTaskNode::DoTask() {
+  try {
+    task_.init();
+
+    RCLCPP_INFO(this->get_logger(), "Task initialized, planning...");
+
+    if (task_.plan(10)) {
+      RCLCPP_INFO(this->get_logger(), "MTC planning succeeded!");
+
+      // 1. 提取并发布轨迹到 RViz
+      auto& best_solution = *task_.solutions().front();
+      task_.introspection().publishSolution(best_solution);
+
+      bool require_approval =
+          this->get_parameter("require_human_approval").as_bool();
+
+      if (require_approval) {
+        RCLCPP_WARN(
+            this->get_logger(),
+            "Trajectory published to RViz. Please inspect the animation.");
+        RCLCPP_WARN(this->get_logger(),
+                    " Waiting for human approval to execute on real robot...");
+
+        approval_state_.store(ApprovalState::WAITING);
+
+        while (approval_state_.load() == ApprovalState::WAITING &&
+               rclcpp::ok()) {
+          rclcpp::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        if (approval_state_.load() == ApprovalState::REJECTED) {
+          RCLCPP_ERROR(this->get_logger(),
+                       "Task execution aborted by operator.");
+          PublishStatus("fail");
+          return;
+        }
+      }
+
+      RCLCPP_INFO(this->get_logger(), "Executing the trajectory...");
+      auto result = task_.execute(best_solution);
+
+      if (result.val == moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
+        RCLCPP_INFO(this->get_logger(),
+                    "Task execution succeeded! Button pressed!");
+        PublishStatus("success");
+      } else {
+        RCLCPP_ERROR(this->get_logger(),
+                     "Task execution failed during movement.");
+        PublishStatus("fail");
+      }
+
+    } else {
+      RCLCPP_ERROR(this->get_logger(), "MTC planning failed.");
+      PublishStatus("fail");
+    }
+
+  } catch (const mtc::InitStageException& e) {
+    RCLCPP_ERROR_STREAM(this->get_logger(),
+                        "Initialization failed: " << e.what());
+
+    task_.printState();
+    PublishStatus("fail");
+  } catch (const std::exception& e) {
+    RCLCPP_ERROR_STREAM(this->get_logger(), "Unexpected error: " << e.what());
+    PublishStatus("fail");
+  }
+}
+
+void ElevatorPressTaskNode::PublishStatus(const std::string& status) {
+  std_msgs::msg::String msg;
+  msg.data = status;
+  status_pub_->publish(msg);
+}
+
+void ElevatorPressTaskNode::PoseArrayCallback(
+    const geometry_msgs::msg::PoseArray::SharedPtr msg) {
+  if (is_busy_.load()) return;
+  std::lock_guard<std::mutex> lock(vision_mutex_);
+
+  latest_pose_array_ = *msg;
+
+  Eigen::AngleAxisd local_rotation(M_PI / 2.0, Eigen::Vector3d::UnitY());
+  Eigen::Quaterniond q_offset(local_rotation);
+
+  for (auto& pose : latest_pose_array_.poses) {
+    Eigen::Quaterniond q_orig(pose.orientation.w, pose.orientation.x,
+                              pose.orientation.y, pose.orientation.z);
+
+    Eigen::Quaterniond q_new = q_orig * q_offset;
+    q_new.normalize();
+
+    pose.orientation.w = q_new.w();
+    pose.orientation.x = q_new.x();
+    pose.orientation.y = q_new.y();
+    pose.orientation.z = q_new.z();
+  }
+}
+
+void ElevatorPressTaskNode::VisionInfoCallback(
+    const std_msgs::msg::String::SharedPtr msg) {
+  if (is_busy_.load()) return;
+  std::lock_guard<std::mutex> lock(vision_mutex_);
+  try {
+    latest_buttons_info_ = json::parse(msg->data);
+  } catch (const std::exception& e) {
+    RCLCPP_DEBUG(this->get_logger(), "JSON parse error: %s", e.what());
+  }
+}
+
+std::string ElevatorPressTaskNode::ParseCommand(const std::string& raw_cmd) {
+  std::string token = raw_cmd;
+  token.erase(0, token.find_first_not_of(" \t\r\n"));
+  token.erase(token.find_last_not_of(" \t\r\n") + 1);
+
+  if (token.find("go ") == 0) token = token.substr(3);
+  if (token.find("outside ") == 0) token = token.substr(8);
+  if (token.find("inside ") == 0) token = token.substr(7);
+
+  token.erase(0, token.find_first_not_of(" \t\r\n"));
+  return token;
+}
+
+void ElevatorPressTaskNode::CommandCallback(
+    const std_msgs::msg::String::SharedPtr msg) {
+  if (is_busy_.load()) {
+    RCLCPP_WARN(this->get_logger(), "Robot is busy. Ignoring command.");
+    return;
+  }
+
+  std::string target_label = ParseCommand(msg->data);
+  geometry_msgs::msg::Pose target_pose;
+  bool found = false;
+
+  {
+    std::lock_guard<std::mutex> lock(vision_mutex_);
+    if (latest_pose_array_.poses.empty()) {
+      RCLCPP_WARN(this->get_logger(), "PoseArray is empty.");
+      PublishStatus("fail");
+      return;
+    }
+
+    try {
+      size_t idx = std::stoul(target_label);
+      if (idx < latest_pose_array_.poses.size()) {
+        target_pose = latest_pose_array_.poses[idx];
+        found = true;
+      }
+    } catch (...) {
+    }
+
+    if (!found && latest_buttons_info_.contains("detections") &&
+        latest_buttons_info_["detections"].is_array()) {
+      const auto& detections = latest_buttons_info_["detections"];
+      for (size_t i = 0; i < detections.size(); ++i) {
+        if (detections[i].contains("cls")) {
+          if (detections[i]["cls"].get<std::string>() == target_label) {
+            if (i < latest_pose_array_.poses.size()) {
+              target_pose = latest_pose_array_.poses[i];
+              found = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!found) {
+    RCLCPP_WARN(this->get_logger(), "Target '%s' not found.",
+                target_label.c_str());
+    PublishStatus("fail");
+    return;
+  }
+
+  Eigen::Vector3d target_xyz(target_pose.position.x, target_pose.position.y,
+                             target_pose.position.z);
+  Eigen::Quaterniond target_quat(
+      target_pose.orientation.w, target_pose.orientation.x,
+      target_pose.orientation.y, target_pose.orientation.z);
+
+  if (std::abs(target_quat.w() - 1.0) < 1e-5 &&
+      target_quat.vec().norm() < 1e-5) {
+    Eigen::Matrix3d rotation_matrix;
+    rotation_matrix.col(0) = Eigen::Vector3d(0, 0, 1);
+    rotation_matrix.col(1) = Eigen::Vector3d(0, -1, 0);
+    rotation_matrix.col(2) = Eigen::Vector3d(-1, 0, 0);
+    target_quat = Eigen::Quaterniond(rotation_matrix);
+  }
+
+  latest_button_pose_ = Eigen::Translation3d(target_xyz) * target_quat;
+  has_valid_pose_.store(true);
+  is_busy_.store(true);
+  PublishStatus("executing");
+
+  bool enable_button_vis = true;
+  this->get_parameter("enable_button_visualization", enable_button_vis);
+  if (enable_button_vis) VisualizeButton();
+
+  std::thread([this]() {
+    SetupTask();
+    has_valid_task_.store(true);
+    DoTask();
+    is_busy_.store(false);
+    has_valid_pose_.store(false);
+    has_valid_task_.store(false);
+  }).detach();
+}
+
+int main(int argc, char** argv) {
+  rclcpp::init(argc, argv);
+  rclcpp::NodeOptions options;
+  options.automatically_declare_parameters_from_overrides(true);
+
+  auto mtc_node = std::make_shared<ElevatorPressTaskNode>(options);
+  mtc_node->InitPlanners();
+  std::thread([mtc_node]() {
+    rclcpp::sleep_for(std::chrono::seconds(2));
+    mtc_node->InitStaticEnvironment();
+  }).detach();
+
+  rclcpp::executors::MultiThreadedExecutor executor;
+  executor.add_node(mtc_node);
+
+  RCLCPP_INFO(mtc_node->get_logger(),
+              "Node is ready. Waiting for button pose messages...");
+  executor.spin();
+  rclcpp::shutdown();
+  return 0;
+}

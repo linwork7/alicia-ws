@@ -1,0 +1,14 @@
+mock_press_button_task:
+  ros__parameters:
+    # 模拟电梯按钮在机械臂正前方 0.55m，高度 0.45m 处
+    target_x: -0.55
+    target_y: 0.0
+    target_z: 0.45
+    
+    # 坐标系必须与 MTC Node 的 world_frame 严格对应
+    world_frame: "base_link"
+    
+    # 话题名称必须与 MTC Node 的订阅名称严格对应
+    button_pose_topic: "/detection/button_pose"
+    execute_topic: "/mission_control/start_execute"
+    approval_service: "approve_execution"
