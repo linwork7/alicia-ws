@@ -45,6 +45,7 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
 from sensor_msgs.msg import Image, CameraInfo
 from geometry_msgs.msg import PoseArray, Pose
 from std_msgs.msg import Header, String
+from std_srvs.srv import SetBool
 from cv_bridge import CvBridge
 from rclpy.duration import Duration
 
@@ -52,6 +53,9 @@ import tf2_ros
 from tf2_ros import TransformException
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+import message_filters
 
 from ament_index_python.packages import get_package_share_directory
 try:
@@ -80,19 +84,28 @@ class CubeDetector(Node):
         # Initialize CV Bridge
         self.bridge = CvBridge()
         # Initialize YOLO (optional)
+        # self.yolo = None
+        # self._set_use_yolo(bool(getattr(self, 'use_yolo', False)), log_prefix='startup')
+        
         self.yolo = None
-        if getattr(self, 'use_yolo', False):
-            if not _YOLO_AVAILABLE:
-                self.get_logger().warn('use_yolo=True but ultralytics not installed; fallback to HSV detection.')
-                self.use_yolo = False
-            else:
+        if _YOLO_AVAILABLE:
+            weights_path = self.yolo_weights or os.path.join(os.path.expanduser('~'), 'alicia_ws', 'best.pt')
+            if os.path.exists(weights_path):
                 try:
-                    weights_path = self.yolo_weights or os.path.join(os.path.expanduser('~'), 'alicia_ws', 'best.pt')
+                    self.get_logger().info(f'Pre-loading YOLO model from {weights_path} (Main Thread)...')
                     self.yolo = YOLO(weights_path)
-                    self.get_logger().info(f'Loaded YOLO weights: {weights_path}')
+                    # self.yolo.to('cuda')
+                    self.get_logger().info('YOLO model loaded and ready in standby.')
                 except Exception as e:
-                    self.get_logger().warn(f'Failed to load YOLO weights: {e}; fallback to HSV detection.')
-                    self.use_yolo = False
+                    self.get_logger().error(f'Failed to pre-load YOLO: {e}')
+            else:
+                self.get_logger().warn(f'YOLO weights NOT FOUND at {weights_path}')
+
+        self.use_yolo = bool(getattr(self, 'use_yolo', False))
+        if self.use_yolo and self.yolo is None:
+            self.use_yolo = False
+            self.get_logger().warn('use_yolo requested but model failed to load. Disabled.')
+        
         
         # Camera intrinsics (will be set from CameraInfo)
         self.camera_matrix = None
@@ -113,14 +126,17 @@ class CubeDetector(Node):
         # Optional per-button ring brightness (lit/unlit) temporal smoothing
         self._brightness_state: Dict[Any, Dict[str, Any]] = {}
         self._brightness_frame_idx = 0
-        
+        # self.image_cb_group = MutuallyExclusiveCallbackGroup()
+        # self.depth_cb_group = MutuallyExclusiveCallbackGroup()
         # QoS profile for image topics
         qos_profile = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
-            depth=1
+            depth=5
         )
-        
+        self.proc_group = MutuallyExclusiveCallbackGroup()
+        self.resp_group = MutuallyExclusiveCallbackGroup()
+
         # Publishers for detected positions (unified topic)
         self.pub_buttons = self.create_publisher(
             PoseArray, '/vision/buttons', 10)
@@ -130,18 +146,38 @@ class CubeDetector(Node):
             String, '/vision/buttons_info', 10)
         self.pub_detection_image = self.create_publisher(
             Image, '/vision/detection_image', 10)
-        
-        # Subscribers
-        self.sub_color_image = self.create_subscription(
-            Image, self.color_topic, self._color_image_callback, qos_profile)
+
         self.sub_camera_info = self.create_subscription(
-            CameraInfo, self.color_info_topic, self._camera_info_callback, 10)
+            CameraInfo, self.color_info_topic, self._camera_info_callback, 10, 
+            callback_group=self.resp_group)
+
+        self.srv_set_use_yolo = self.create_service(
+            SetBool, '/vision/set_use_yolo', self._on_set_use_yolo, 
+            callback_group=self.resp_group)
+
+        self.color_sub = message_filters.Subscriber(
+            self, Image, self.color_topic, qos_profile=qos_profile)
+        self.depth_sub = message_filters.Subscriber(
+            self, Image, self.depth_topic, qos_profile=qos_profile)
+        self.ts = message_filters.ApproximateTimeSynchronizer(
+            [self.color_sub, self.depth_sub], queue_size=20, slop=2.0)
+        self.ts.registerCallback(self._synchronized_callback)
+
+        # Subscribers
+        # self.sub_color_image = self.create_subscription(
+        #     Image, self.color_topic, self._color_image_callback, qos_profile)
+
+        # self.sub_camera_info = self.create_subscription(
+        #     CameraInfo, self.color_info_topic, self._camera_info_callback, 10)
         
-        if self.depth_mode:
-            self.sub_depth_image = self.create_subscription(
-                Image, self.depth_topic, self._depth_image_callback, qos_profile)
-            self.sub_depth_info = self.create_subscription(
-                CameraInfo, self.depth_info_topic, self._depth_info_callback, 10)
+        # if self.depth_mode:
+        #     self.sub_depth_image = self.create_subscription(
+        #         Image, self.depth_topic, self._depth_image_callback, qos_profile)
+        #     self.sub_depth_info = self.create_subscription(
+        #         CameraInfo, self.depth_info_topic, self._depth_info_callback, 10)
+
+        # Runtime toggle: ros2 service call /vision/set_use_yolo std_srvs/srv/SetBool "{data: true|false}"
+        # self.srv_set_use_yolo = self.create_service(SetBool, '/vision/set_use_yolo', self._on_set_use_yolo)
         
         # Load calibration data
         self._load_calibration()
@@ -162,6 +198,81 @@ class CubeDetector(Node):
         
         # Print startup info
         self._print_startup_info()
+
+    # def _set_use_yolo(self, enabled: bool, log_prefix: str = 'runtime') -> bool:
+    #     """Enable/disable YOLO at runtime without restarting node."""
+    #     enable = bool(enabled)
+    #     if enable:
+    #         if not _YOLO_AVAILABLE:
+    #             self.get_logger().warn(f'{log_prefix}: ultralytics unavailable, keep HSV mode')
+    #             self.use_yolo = False
+    #             self.yolo = None
+    #             return False
+    #         if self.yolo is None:
+    #             try:
+    #                 weights_path = self.yolo_weights or os.path.join(os.path.expanduser('~'), 'alicia_ws', 'best.pt')
+    #                 self.yolo = YOLO(weights_path)
+    #                 self.get_logger().info(f'{log_prefix}: YOLO enabled, weights={weights_path}')
+    #             except Exception as e:
+    #                 self.get_logger().warn(f'{log_prefix}: failed to load YOLO ({e}), keep HSV mode')
+    #                 self.use_yolo = False
+    #                 self.yolo = None
+    #                 return False
+    #         self.use_yolo = True
+    #         return True
+
+    #     # Disable YOLO and free model object.
+    #     self.use_yolo = False
+    #     self.yolo = None
+    #     self.get_logger().info(f'{log_prefix}: YOLO disabled, fallback HSV mode')
+    #     return True
+
+    def _synchronized_callback(self, color_msg, depth_msg):
+        if not self.camera_info_received:
+            return
+        # self.get_logger().info(f'Sync callback.')
+
+        try:
+            cv_image = self.bridge.imgmsg_to_cv2(color_msg, 'bgr8')
+            self.depth_image = self.bridge.imgmsg_to_cv2(depth_msg, 'passthrough')
+            
+            analysis_bgr = cv_image.copy() if self.analyze_button_brightness else None
+            
+            detections = self._detect_cubes(cv_image)
+            self._process_detections(detections, cv_image, color_msg.header, analysis_bgr=analysis_bgr)
+            
+            if getattr(self, 'show_image', False):
+                cv2.imshow('Cube Detection (Synced)', cv_image)
+                cv2.waitKey(1)
+
+            detection_msg = self.bridge.cv2_to_imgmsg(cv_image, 'bgr8')
+            detection_msg.header = color_msg.header
+            self.pub_detection_image.publish(detection_msg)
+
+        except Exception as e:
+            self.get_logger().error(f'Sync callback error: {e}')
+
+    def _on_set_use_yolo(self, request: SetBool.Request, response: SetBool.Response):
+        enable = bool(request.data)
+        
+        if enable:
+            if self.yolo is not None:
+                self.use_yolo = True
+                response.success = True
+                response.message = "YOLO inference ENABLED"
+                self.get_logger().info("Service triggered: YOLO inference ENABLED")
+            else:
+                self.use_yolo = False
+                response.success = False
+                response.message = "YOLO model was not pre-loaded at startup!"
+                self.get_logger().warn("Service triggered: Tried to enable YOLO, but model is None")
+        else:
+            self.use_yolo = False
+            response.success = True
+            response.message = "YOLO inference DISABLED (HSV fallback mode)"
+            self.get_logger().info("Service triggered: YOLO inference DISABLED")
+            
+        return response
     
     def _declare_parameters(self):
         """Declare ROS parameters"""
@@ -563,10 +674,11 @@ class CubeDetector(Node):
     def _detect_cubes(self, image):
         """Detect objects in image. If YOLO enabled -> 'buttons', else HSV -> mapped to 'buttons'."""
         # Path 1: YOLO
-        if getattr(self, 'use_yolo', False) and self.yolo is not None:
+        if self.use_yolo and self.yolo is not None:
             detections = {'buttons': []}
+            yolo_conf_th = 0.55
             try:
-                results = self.yolo(image, verbose=False)
+                results = self.yolo(image, conf=yolo_conf_th, iou=0.45, verbose=False)
                 if results and len(results) > 0:
                     res = results[0]
                     names = res.names if hasattr(res, 'names') else {}
@@ -576,6 +688,8 @@ class CubeDetector(Node):
                             box = boxes[i]
                             x1, y1, x2, y2 = box.xyxy[0].tolist()
                             conf = float(box.conf[0]) if hasattr(box, 'conf') else 0.0
+                            if conf < yolo_conf_th:
+                                continue
                             cls_id = int(box.cls[0]) if hasattr(box, 'cls') else -1
                             cls_name = names.get(cls_id, str(cls_id)) if isinstance(names, dict) else str(cls_id)
                             cx = (x1 + x2) / 2.0
@@ -596,7 +710,12 @@ class CubeDetector(Node):
                 self.get_logger().error(f'YOLO detect error: {e}')
             return detections
 
-        # Path 2: HSV mapped to 'buttons'
+        # Path 2: use_yolo is disabled -> keep vision pipeline alive but skip HSV detection.
+        # This mode is used for prewarm/preview (camera stream ready, low CPU load).
+        if not getattr(self, 'use_yolo', False):
+            return {'buttons': []}
+
+        # Path 3: fallback HSV mapped to 'buttons' (kept for robustness).
         detections = {'buttons': []}
         
         # Get image brightness for adaptive thresholds
@@ -791,7 +910,7 @@ class CubeDetector(Node):
         normal, plane_point, _ = self.a4_plane
         return self._pixel_to_plane_point(cx, cy, normal, plane_point)
     
-    def _transform_to_base(self, pos_camera):
+    def _transform_to_base(self, pos_camera, header):
         """
         Transform position from camera optical frame to base frame.
         
@@ -805,7 +924,7 @@ class CubeDetector(Node):
             # Get transform from camera to base
             transform = self.tf_buffer.lookup_transform(
                 self.base_frame, self.camera_frame,
-                rclpy.time.Time(), timeout=Duration(seconds=0.5))
+                rclpy.time.Time())
             
             if not self.tf_ready:
                 self.tf_ready = True
@@ -1006,7 +1125,7 @@ class CubeDetector(Node):
 
                 pos_camera = self._get_3d_position(cx, cy, box=det.get('box'))
                 if pos_camera is not None:
-                    pos_base = self._transform_to_base(pos_camera)
+                    pos_base = self._transform_to_base(pos_camera, header)
                     if pos_base is not None:
                         pose = Pose()
                         pose.position.x = float(pos_base[0])
@@ -1121,7 +1240,7 @@ class CubeDetector(Node):
         try:
             self.tf_buffer.lookup_transform(
                 self.base_frame, self.camera_frame,
-                rclpy.time.Time(), timeout=Duration(seconds=0.1))
+                rclpy.time.Time())
             self.tf_ready = True
             return True
         except TransformException:
@@ -1161,31 +1280,19 @@ def _sanitize_argv_for_rclpy(argv):
 
 
 def main(args=None):
-    """Main function"""
-    argv = list(sys.argv if args is None else args)
-    argv = _sanitize_argv_for_rclpy(argv)
-    rclpy.init(args=argv)
-    print('[cube_detection] rclpy initialized, creating node...', flush=True)
-
+    rclpy.init(args=args)
+    node = CubeDetector()
+    
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(node)
+    
     try:
-        node = CubeDetector()
-    except Exception:
-        print('[cube_detection] Failed to create CubeDetector node:', file=sys.stderr)
-        import traceback
-        traceback.print_exc()
-        rclpy.shutdown()
-        sys.exit(1)
-
-    try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
-        node.shutdown()
         node.destroy_node()
         rclpy.shutdown()
 
-
 if __name__ == '__main__':
     main()
-

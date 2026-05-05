@@ -19,11 +19,13 @@ from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
 
 from geometry_msgs.msg import PoseArray, PoseStamped
+from control_msgs.action import FollowJointTrajectory
 from moveit_msgs.action import ExecuteTrajectory
 from moveit_msgs.msg import Constraints, JointConstraint, RobotTrajectory
 from moveit_msgs.srv import GetMotionPlan, GetPositionIK
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 # Stage1 position-only IK: euler fallback grid (deg, scipy seq). TF orientation is tried first.
 # moveit_msgs/MoveItErrorCodes (common)
@@ -76,6 +78,9 @@ class MoveToBasePose(Node):
         self._latest_targets: Optional[PoseArray] = None
         self._startup_home_done = False
         self._startup_home_timer = None
+        self.gripper_action_client = ActionClient(
+            self, FollowJointTrajectory, self.gripper_follow_action
+        )
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -85,6 +90,8 @@ class MoveToBasePose(Node):
         self.create_subscription(String, self.buttons_info_topic, self._on_buttons_info, 10)
         self.create_subscription(PoseArray, self.target_topic, self._on_targets, 10)
         self.create_subscription(PoseStamped, self.input_topic, self._on_target_pose, 10)
+        self.status_pub = self.create_publisher(String, '/move_to_base_status', 10)
+        self._status_timer = self.create_timer(1.0, self._publish_ready_heartbeat)
         self.get_logger().info(
             f'Command (button/label): String "{self.command_topic}" — e.g. class name from vision, '
             f'or index "0", or "x y z". Cache: "{self.buttons_info_topic}". '
@@ -111,8 +118,16 @@ class MoveToBasePose(Node):
         self.declare_parameter('ik_timeout_sec', 1.2)
         self.declare_parameter('ik_attempts', 6)
         self.declare_parameter('ik_euler_sequence', 'xyz')
-        self.declare_parameter('target_offset_forward_m', -0.015)
-        self.declare_parameter('target_offset_left_m', -0.0)
+        # Scene-aware command: outside/inside can use different left offsets.
+        # Command examples:
+        #   "outside up" / "inside 3" / "go outside down"
+        self.declare_parameter('default_scene', 'outside')
+        self.declare_parameter('target_offset_left_outside_m', 0.00)
+        self.declare_parameter('target_offset_left_inside_m', -0.02)
+        self.declare_parameter('target_offset_up_outside_m', 0.06)
+        self.declare_parameter('target_offset_up_inside_m', 0.04)
+        self.declare_parameter('target_offset_forward_m', -0.025)
+        self.declare_parameter('target_offset_left_m', -0.02)
         self.declare_parameter('target_offset_up_m', 0.06)
         self.declare_parameter('stage1_enable', True)
         self.declare_parameter('stage1_x_travel_max_fraction', 0.25)
@@ -133,9 +148,28 @@ class MoveToBasePose(Node):
         self.declare_parameter('stage2_fallback_snapshot_on_fail', True)
         self.declare_parameter('reach_target_after_stage2', True)
         self.declare_parameter('stage1_try_tf_orientation_first', True)
-        self.declare_parameter('home_joint_deg', [-21.0, -8.0, -19.0, 25.0, 85.0, -2.0])
+        self.declare_parameter('home_joint_deg', [-21.0, -8.0, -19.0, 25.0, 75.0, -2.0])
+        # self.declare_parameter('home_joint_deg', [0.0, 14.7, -17.0, 0.0, 45.0, 0.0])        
+        # Panel observation pose (deg) for elevator outside: 6 joints.
+        # Command: "panel_pose"
+        self.declare_parameter('panel_joint_deg', [0.0, 45.0, 8.0, 0.0, -10.0, 0.0])
+        # Outdoor reset pose (rad), used after outside press before navigation continues.
+        # Command: "outdoor_panel_pose"
+        self.declare_parameter(
+            'outdoor_panel_joint_rad',
+            [0.0, 0.257708772364787, -0.29759227284, 0.0, 1.313087554430109, 0.0],
+        )
         self.declare_parameter('startup_move_to_home', True)
         self.declare_parameter('return_home_after_move', True)
+        # Outside move post-action reset strategy:
+        # True  -> auto return to outdoor_panel_joint_rad
+        # False -> keep current pose (no auto reset for outside)
+        self.declare_parameter('return_outside_to_panel_after_move', True)
+        self.declare_parameter('startup_close_gripper', True)
+        self.declare_parameter('gripper_follow_action', '/Gripper_controller/follow_joint_trajectory')
+        self.declare_parameter('gripper_joint_name', 'Gripper')
+        self.declare_parameter('gripper_close_position', 0.024)
+        self.declare_parameter('gripper_close_duration_s', 1.2)
 
     def _load_params(self):
         self.command_topic = str(self.get_parameter('command_topic').value)
@@ -143,6 +177,13 @@ class MoveToBasePose(Node):
         self.target_topic = str(self.get_parameter('target_topic').value)
         self.target_index = int(self.get_parameter('target_index').value)
         self.input_topic = str(self.get_parameter('input_topic').value)
+        self.default_scene = str(self.get_parameter('default_scene').value).strip().lower()
+        if self.default_scene not in ('outside', 'inside'):
+            self.default_scene = 'outside'
+        self.target_offset_left_outside_m = float(self.get_parameter('target_offset_left_outside_m').value)
+        self.target_offset_left_inside_m = float(self.get_parameter('target_offset_left_inside_m').value)
+        self.target_offset_up_outside_m = float(self.get_parameter('target_offset_up_outside_m').value)
+        self.target_offset_up_inside_m = float(self.get_parameter('target_offset_up_inside_m').value)
         self.base_frame = str(self.get_parameter('base_frame').value)
         self.planning_group = str(self.get_parameter('planning_group').value)
         self.ee_link = str(self.get_parameter('ee_link').value)
@@ -178,8 +219,43 @@ class MoveToBasePose(Node):
             self.home_joint_rad = [math.radians(float(v)) for v in home_deg_raw[:len(self.arm_joint_names)]]
         else:
             self.home_joint_rad = [math.radians(v) for v in (-21.0, -8.0, -19.0, 25.0, 85.0, -2.0)]
+
+        panel_deg_raw = self.get_parameter('panel_joint_deg').value
+        self.panel_joint_rad: List[float] = []
+        if isinstance(panel_deg_raw, (list, tuple)) and len(panel_deg_raw) >= len(self.arm_joint_names):
+            try:
+                self.panel_joint_rad = [
+                    math.radians(float(v)) for v in panel_deg_raw[: len(self.arm_joint_names)]
+                ]
+            except (TypeError, ValueError):
+                self.panel_joint_rad = []
+        if not self.panel_joint_rad:
+            self.panel_joint_rad = [math.radians(v) for v in (0.0, 45.0, 8.0, 0.0, -10.0, 0.0)]
+
+        outdoor_panel_rad_raw = self.get_parameter('outdoor_panel_joint_rad').value
+        self.outdoor_panel_joint_rad: List[float] = []
+        if isinstance(outdoor_panel_rad_raw, (list, tuple)) and len(outdoor_panel_rad_raw) >= len(self.arm_joint_names):
+            try:
+                self.outdoor_panel_joint_rad = [
+                    float(v) for v in outdoor_panel_rad_raw[: len(self.arm_joint_names)]
+                ]
+            except (TypeError, ValueError):
+                self.outdoor_panel_joint_rad = []
+        if not self.outdoor_panel_joint_rad:
+            self.outdoor_panel_joint_rad = [0.0, 0.257708772364787, -0.29759227284, 0.0, 1.313087554430109, 0.0]
+
+        self.indoor_panel_joint_rad =[math.radians(v) for v in (-21.0, -8.0, -19.0, 25.0, 85.0, -2.0)]
         self.startup_move_to_home = bool(self.get_parameter('startup_move_to_home').value)
         self.return_home_after_move = bool(self.get_parameter('return_home_after_move').value)
+        self.return_outside_to_panel_after_move = bool(
+        
+            self.get_parameter('return_outside_to_panel_after_move').value
+        )
+        self.startup_close_gripper = bool(self.get_parameter('startup_close_gripper').value)
+        self.gripper_follow_action = str(self.get_parameter('gripper_follow_action').value)
+        self.gripper_joint_name = str(self.get_parameter('gripper_joint_name').value)
+        self.gripper_close_position = float(self.get_parameter('gripper_close_position').value)
+        self.gripper_close_duration_s = max(0.2, float(self.get_parameter('gripper_close_duration_s').value))
         s2 = self.get_parameter('stage2_ref_rpy_deg').value
         self.stage2_ref_rpy_deg: Optional[Tuple[float, float, float]] = None
         if isinstance(s2, (list, tuple)) and len(s2) >= 3:
@@ -229,6 +305,12 @@ class MoveToBasePose(Node):
         token = token.strip()
         if not token:
             return None
+        low = token.lower()
+        # Accept command forms from BT: "go up" / "go down" / "go <label>"
+        if low.startswith("go "):
+            token = token[3:].strip()
+            if not token:
+                return None
         t = token.replace(',', ' ').split()
         if len(t) == 3:
             try:
@@ -248,6 +330,30 @@ class MoveToBasePose(Node):
         p = self._latest_targets.poses[idx].position
         return (float(p.x), float(p.y), float(p.z))
 
+    def _parse_scene_command(self, raw: str) -> Tuple[str, str]:
+        """
+        Parse optional scene prefix from command.
+        Supported:
+          - "outside <token>" / "inside <token>"
+          - "go outside <token>" / "go inside <token>"
+          - legacy "<token>" -> default_scene
+        """
+        scene = self.default_scene
+        token = raw.strip()
+        parts = token.replace(',', ' ').split()
+        if not parts:
+            return scene, token
+        p0 = parts[0].lower()
+        if p0 in ('outside', 'inside'):
+            scene = p0
+            token = ' '.join(parts[1:]).strip()
+            return scene, token
+        if p0 == 'go' and len(parts) >= 2 and parts[1].lower() in ('outside', 'inside'):
+            scene = parts[1].lower()
+            token = ' '.join(parts[2:]).strip()
+            return scene, token
+        return scene, token
+
     def _on_cmd(self, msg: String):
         if self._busy:
             self.get_logger().warn('Busy; ignore command')
@@ -258,13 +364,136 @@ class MoveToBasePose(Node):
         raw = msg.data.strip()
         if not raw:
             return
-        xyz = self._resolve_command_to_xyz(raw)
+        # Special command: move all arm joints to a taught pose (deg).
+        # Example: "panel_pose" (default from panel_joint_deg)
+        if raw.strip().lower() in ("panel_pose", "panel", "observe_panel"):
+            if len(self.panel_joint_rad) != len(self.arm_joint_names):
+                self.get_logger().warn('panel_pose: panel_joint_deg length mismatch')
+                self._publish_status('fail')
+                return
+            degs = [round(math.degrees(v), 1) for v in self.panel_joint_rad]
+            self.get_logger().info(f'Command -> panel_pose joints(deg)={degs}')
+            self._dispatch_joint_pose(self.panel_joint_rad, tag='panel_pose')
+            return
+        # Special command: move to outside reset pose explicitly.
+        # Example: "outdoor_panel_pose"
+        if raw.strip().lower() in ("outdoor_panel_pose", "outdoor_panel", "outside_reset_pose"):
+            if len(self.outdoor_panel_joint_rad) != len(self.arm_joint_names):
+                self.get_logger().warn('outdoor_panel_pose: outdoor_panel_joint_rad length mismatch')
+                self._publish_status('fail')
+                return
+            degs = [round(math.degrees(v), 1) for v in self.outdoor_panel_joint_rad]
+            self.get_logger().info(f'Command -> outdoor_panel_pose joints(deg)={degs}')
+            self._dispatch_joint_pose(self.outdoor_panel_joint_rad, tag='outdoor_panel_pose')
+            return
+        # Special command: move to home joint pose explicitly (no button click semantics).
+        # Example: "home_pose"
+        if raw.strip().lower() in ("home_pose", "home", "arm_home"):
+            if len(self.home_joint_rad) != len(self.arm_joint_names):
+                self.get_logger().warn('home_pose: home_joint_deg length mismatch')
+                self._publish_status('fail')
+                return
+            degs = [round(math.degrees(v), 1) for v in self.home_joint_rad]
+            self.get_logger().info(f'Command -> home_pose joints(deg)={degs}')
+            self._dispatch_joint_pose(self.home_joint_rad, tag='home_pose')
+            return
+        # Special command: adjust Joint1 only (deg) while keeping other joints unchanged.
+        # Example: "joint1_deg -30"
+        parts = raw.replace(",", " ").split()
+        if len(parts) >= 2 and parts[0].lower() in ("joint1_deg", "j1_deg", "elev_joint1_deg"):
+            try:
+                deg = float(parts[1])
+            except ValueError:
+                self.get_logger().warn(f'Invalid joint1_deg value: "{raw}"')
+                return
+            self.get_logger().info(f'Command -> set Joint1 to {deg:.1f} deg (token="{raw}")')
+            self._dispatch_joint1_deg(deg)
+            return
+        scene, token = self._parse_scene_command(raw)
+        xyz = self._resolve_command_to_xyz(token)
         if xyz is None:
             labels = ', '.join(sorted(self._latest_by_label.keys())) if self._latest_by_label else '<empty>'
             self.get_logger().warn(f'Unknown target "{raw}". Cached labels: {labels}')
             return
-        self.get_logger().info(f'Command -> target {xyz} (token="{raw}")')
-        self._dispatch_move(xyz)
+        self.get_logger().info(f'Command -> scene={scene} target={xyz} (token="{raw}")')
+        self._dispatch_move(xyz, scene)
+
+    def _dispatch_joint_pose(self, joint_positions_rad: List[float], tag: str) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(
+            target=self._run_joint_pose, args=(list(joint_positions_rad), str(tag)), daemon=True
+        ).start()
+
+    def _run_joint_pose(self, joint_positions_rad: List[float], tag: str) -> None:
+        ok = False
+        try:
+            if len(joint_positions_rad) != len(self.arm_joint_names):
+                self.get_logger().error(f'{tag}: joint length mismatch')
+                ok = False
+            else:
+                ok, _ = self._move_joints(joint_positions_rad, start_joint_state=self._current_joint_state)
+            if ok:
+                self._last_cmd_time = time.time()
+                self.get_logger().info(f'{tag}: move done')
+            else:
+                self.get_logger().error(f'{tag}: move failed')
+            self._publish_status('success' if ok else 'fail')
+        finally:
+            self._busy = False
+
+    def _dispatch_joint1_deg(self, deg: float) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        threading.Thread(target=self._run_joint1_deg, args=(float(deg),), daemon=True).start()
+
+    def _run_joint1_deg(self, deg: float) -> None:
+        ok = False
+        try:
+            ok = self._move_joint1_deg(deg)
+            if ok:
+                self._last_cmd_time = time.time()
+                self.get_logger().info('Joint1 move done')
+            else:
+                self.get_logger().error('Joint1 move failed')
+            self._publish_status('success' if ok else 'fail')
+        finally:
+            self._busy = False
+
+    def _joint_positions_from_joint_state(self, js: JointState) -> Optional[List[float]]:
+        """Extract positions for self.arm_joint_names from a JointState (tolerate namespace prefixes)."""
+        if js is None or not js.name or not js.position:
+            return None
+        name_to_pos = {}
+        for n, p in zip(js.name, js.position):
+            name_to_pos[str(n)] = float(p)
+            name_to_pos[self._joint_short_name(str(n))] = float(p)
+        out: List[float] = []
+        for jn in self.arm_joint_names:
+            v = name_to_pos.get(jn)
+            if v is None:
+                v = name_to_pos.get(self._joint_short_name(jn))
+            if v is None:
+                return None
+            out.append(float(v))
+        return out
+
+    def _move_joint1_deg(self, deg: float) -> bool:
+        if self._current_joint_state is None:
+            self.get_logger().warn('joint1_deg: missing /joint_states; cannot keep other joints unchanged')
+            return False
+        override = JointState()
+        override.name = ['Joint1']
+        override.position = [math.radians(float(deg))]
+        merged = self._merge_joint_positions(self._current_joint_state, override)
+        joints = self._joint_positions_from_joint_state(merged)
+        if joints is None:
+            self.get_logger().warn('joint1_deg: failed to extract merged joint positions')
+            return False
+        ok, _ = self._move_joints(joints, start_joint_state=self._current_joint_state)
+        return ok
 
     def _on_target_pose(self, msg: PoseStamped):
         if self._busy:
@@ -274,28 +503,50 @@ class MoveToBasePose(Node):
             self.get_logger().warn('Command too frequent; ignore')
             return
         p = msg.pose.position
-        self._dispatch_move((float(p.x), float(p.y), float(p.z)))
+        self._dispatch_move((float(p.x), float(p.y), float(p.z)), self.default_scene)
 
-    def _dispatch_move(self, target: Tuple[float, float, float]) -> None:
+    def _dispatch_move(self, target: Tuple[float, float, float], scene: str) -> None:
         if self._busy:
             return
         self._busy = True
-        threading.Thread(target=self._run_move, args=(target,), daemon=True).start()
+        threading.Thread(target=self._run_move, args=(target, scene), daemon=True).start()
 
-    def _run_move(self, target: Tuple[float, float, float]) -> None:
+    def _run_move(self, target: Tuple[float, float, float], scene: str) -> None:
+        ok = False
         try:
-            ok = self._pipeline(target)
+            ok = self._pipeline(target, scene)
             if ok:
                 self._last_cmd_time = time.time()
                 self.get_logger().info('Move done')
             else:
                 self.get_logger().error('Move failed')
-            if self.return_home_after_move:
+            # self._publish_status('success' if ok else 'fail')
+            scene_low = str(scene).strip().lower()
+            if scene_low == 'outside':
+                if self.return_outside_to_panel_after_move:
+                    panel_ok = self._move_outdoor_panel_joints('post-move outside return')
+                    if not panel_ok:
+                        self.get_logger().warn('post-move outside return to outdoor_panel failed')
+                    ok = ok and panel_ok
+            elif self.return_home_after_move:
                 home_ok = self._move_home_joints('post-move return')
                 if not home_ok:
                     self.get_logger().warn('post-move return home failed')
+                ok = ok and home_ok
+            self._publish_status('success' if ok else 'fail')
         finally:
             self._busy = False
+
+    def _publish_status(self, value: str) -> None:
+        msg = String()
+        msg.data = str(value)
+        self.status_pub.publish(msg)
+
+    def _publish_ready_heartbeat(self) -> None:
+        # Publish readiness periodically so BT can gate command dispatch
+        # until startup home is complete and node is idle.
+        if self._startup_home_done and (not self._busy):
+            self._publish_status('ready')
 
     def _maybe_do_startup_home(self) -> None:
         if self._startup_home_done:
@@ -305,6 +556,7 @@ class MoveToBasePose(Node):
             return
         if not self.startup_move_to_home:
             self._startup_home_done = True
+            self._publish_status('ready')
             if self._startup_home_timer is not None:
                 self._startup_home_timer.cancel()
                 self._startup_home_timer = None
@@ -318,15 +570,63 @@ class MoveToBasePose(Node):
     def _run_startup_home(self) -> None:
         try:
             home_ok = self._move_home_joints('startup init')
-            if home_ok:
+            close_ok = True
+            if home_ok and self.startup_close_gripper:
+                close_ok = self._close_gripper('startup init')
+            if home_ok and close_ok:
                 self.get_logger().info('startup home done')
+                if self.startup_close_gripper:
+                    self.get_logger().info('startup gripper close done')
+                self._publish_status('ready')
             else:
                 self.get_logger().error('startup home failed')
+                if home_ok and not close_ok:
+                    self.get_logger().error('startup gripper close failed')
+                self._publish_status('fail')
         finally:
             self._busy = False
             if self._startup_home_timer is not None:
                 self._startup_home_timer.cancel()
                 self._startup_home_timer = None
+
+    def _close_gripper(self, tag: str) -> bool:
+        if not self.gripper_action_client.wait_for_server(timeout_sec=2.0):
+            self.get_logger().error(f'{tag}: gripper action not available: {self.gripper_follow_action}')
+            return False
+        goal_msg = FollowJointTrajectory.Goal()
+        traj = JointTrajectory()
+        traj.joint_names = [self.gripper_joint_name]
+        pt = JointTrajectoryPoint()
+        pt.positions = [float(self.gripper_close_position)]
+        pt.time_from_start = Duration(seconds=float(self.gripper_close_duration_s)).to_msg()
+        traj.points = [pt]
+        goal_msg.trajectory = traj
+        self.get_logger().info(
+            f"{tag}: closing gripper {self.gripper_joint_name} to {self.gripper_close_position:.4f}"
+        )
+        send_future = self.gripper_action_client.send_goal_async(goal_msg)
+        deadline = time.time() + 4.0
+        while rclpy.ok() and not send_future.done():
+            if time.time() > deadline:
+                self.get_logger().error(f'{tag}: gripper goal acceptance timeout')
+                return False
+            time.sleep(0.02)
+        goal_handle = send_future.result()
+        if goal_handle is None or not goal_handle.accepted:
+            self.get_logger().error(f'{tag}: gripper goal rejected')
+            return False
+        result_future = goal_handle.get_result_async()
+        deadline = time.time() + self.gripper_close_duration_s + 6.0
+        while rclpy.ok() and not result_future.done():
+            if time.time() > deadline:
+                self.get_logger().error(f'{tag}: gripper result timeout')
+                return False
+            time.sleep(0.02)
+        res = result_future.result()
+        if res is None:
+            self.get_logger().error(f'{tag}: gripper result is None')
+            return False
+        return getattr(res.result, 'error_code', 1) == 0
 
     def _move_home_joints(self, tag: str) -> bool:
         if len(self.home_joint_rad) != len(self.arm_joint_names):
@@ -338,17 +638,38 @@ class MoveToBasePose(Node):
         ok, _ = self._move_joints(self.home_joint_rad, start_joint_state=self._current_joint_state)
         return ok
 
-    def _offset_target_xyz(self, target: Tuple[float, float, float]) -> Tuple[float, float, float]:
+    def _move_outdoor_panel_joints(self, tag: str) -> bool:
+        if len(self.outdoor_panel_joint_rad) != len(self.arm_joint_names):
+            self.get_logger().error(
+                f'{tag}: outdoor_panel_joint_rad length mismatch, expected {len(self.arm_joint_names)}'
+            )
+            return False
+        degs = [round(math.degrees(v), 1) for v in self.outdoor_panel_joint_rad]
+        self.get_logger().info(f'{tag}: moving to outdoor_panel joints (deg)={degs}')
+        ok, _ = self._move_joints(self.outdoor_panel_joint_rad, start_joint_state=self._current_joint_state)
+        return ok
+
+    def _offset_target_xyz(self, target: Tuple[float, float, float], scene: str) -> Tuple[float, float, float]:
+        scene_low = str(scene).strip().lower()
+        if scene_low == 'inside':
+            left_offset = self.target_offset_left_inside_m
+            up_offset = self.target_offset_up_inside_m
+        elif scene_low == 'outside':
+            left_offset = self.target_offset_left_outside_m
+            up_offset = self.target_offset_up_outside_m
+        else:
+            left_offset = self.target_offset_left_m
+            up_offset = self.target_offset_up_m
         return (
             target[0] + self.target_offset_forward_m,
-            target[1] + self.target_offset_left_m,
-            target[2] + self.target_offset_up_m,
+            target[1] + left_offset,
+            target[2] + up_offset,
         )
 
-    def _pipeline(self, target: Tuple[float, float, float]) -> bool:
+    def _pipeline(self, target: Tuple[float, float, float], scene: str) -> bool:
         self._align_reference_rpy_deg = None
         self._exec_diag_remaining = 3
-        x, y, z = self._offset_target_xyz(target)
+        x, y, z = self._offset_target_xyz(target, scene)
         tz = z
         ee = self._lookup_ee_in_base()
         xe = ee[0][0] if ee is not None else float('nan')
@@ -915,3 +1236,8 @@ def main(args=None):
 
 if __name__ == '__main__':
     main()
+
+
+
+
+

@@ -24,6 +24,22 @@
         <joint name="Joint5" value="0"/>
         <joint name="Joint6" value="0"/>
     </group_state>
+    <group_state name="outdoor_panel" group="Alicia">
+        <joint name="Joint1" value="-0.7654564131549351"/>
+        <joint name="Joint2" value="0.28685440733461487"/>
+        <joint name="Joint3" value="0.4034369472139234"/>
+        <joint name="Joint4" value="-1.4173982480063325"/>
+        <joint name="Joint5" value="-1.129009859883832"/>
+        <joint name="Joint6" value="1.6566992509164926"/>
+    </group_state>
+    <group_state name="indoor panel" group="Alicia">
+        <joint name="Joint1" value="0.3083301383650139"/>
+        <joint name="Joint2" value="-0.3359417925469552"/>
+        <joint name="Joint3" value="-0.2009514832130188"/>
+        <joint name="Joint4" value="-1.2379224958237125"/>
+        <joint name="Joint5" value="1.4818254410975298"/>
+        <joint name="Joint6" value="0.1687378866674205"/>
+    </group_state>
     <group_state name="open" group="Gripper">
         <joint name="Gripper" value="0"/>
     </group_state>
