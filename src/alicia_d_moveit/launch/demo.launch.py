@@ -87,8 +87,8 @@ def launch_setup(context, *args, **kwargs):
     # Move group node (with fake_execution=true for demo)
     move_group_params = {
         "allow_trajectory_execution": True,
-        "fake_execution": True,  # Demo mode uses fake execution
-        "capabilities": "",
+        "fake_execution": False,  # Demo mode uses fake execution
+        "capabilities": "move_group/ExecuteTaskSolutionCapability",
         "disable_capabilities": "",
         "monitor_dynamics": False,
     }

@@ -86,9 +86,11 @@ def launch_setup(context, *args, **kwargs):
     move_group_params = {
         "allow_trajectory_execution": True,
         "fake_execution": False,
-        "capabilities": "",
+        "capabilities": "move_group/ExecuteTaskSolutionCapability",
         "disable_capabilities": "",
         "monitor_dynamics": False,
+        "trajectory_execution.allowed_execution_duration_scaling": 2.0,
+        "trajectory_execution.allowed_goal_duration_margin": 5.0,
     }
     
     move_group_node = Node(
