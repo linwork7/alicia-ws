@@ -40,6 +40,7 @@ def launch_setup(context, *args, **kwargs):
             moveit_config.to_dict(), # 底层运动学/碰撞参数
             mtc_config_file          # 我们的业务逻辑参数
         ],
+        prefix=['taskset -c 3'],
     )
     
     return [mtc_node]

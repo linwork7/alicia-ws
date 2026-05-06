@@ -57,6 +57,7 @@ install(DIRECTORY config
 )
 install(PROGRAMS
   scripts/mock_press_button_task.py
+  scripts/mock_vision.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

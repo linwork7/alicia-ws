@@ -49,16 +49,22 @@ Alicia_controller:
       # goal: 0.01
       # goal: 0.06
       Joint1:
-        goal: 0.07
+        trajectory: 0.5
+        goal: 0.1
       Joint2:
-        goal: 0.07
+        trajectory: 0.5
+        goal: 0.1
       Joint3:
+        trajectory: 0.5
         goal: 0.05
       Joint4:
+        trajectory: 0.5
         goal: 0.05
       Joint5:
+        trajectory: 0.5
         goal: 0.05
       Joint6:
+        trajectory: 0.5
         goal: 0.05
 Gripper_controller:
   ros__parameters:

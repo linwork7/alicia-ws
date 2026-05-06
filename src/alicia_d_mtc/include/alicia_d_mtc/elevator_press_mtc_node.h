@@ -1,5 +1,6 @@
 #pragma once
 
+#include <moveit/move_group_interface/move_group_interface.h>
 #include <moveit/robot_model_loader/robot_model_loader.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/pipeline_planner.h>
@@ -7,16 +8,17 @@
 
 #include <Eigen/Geometry>
 #include <atomic>
+#include <geometry_msgs/msg/pose_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/set_bool.hpp>
 #include <visualization_msgs/msg/marker.hpp>
-#include <geometry_msgs/msg/pose_array.hpp>
-#include <nlohmann/json.hpp>
 
 namespace mtc = moveit::task_constructor;
 
@@ -42,6 +44,14 @@ class ElevatorPressTaskNode : public rclcpp::Node {
   void CommandCallback(const std_msgs::msg::String::SharedPtr msg);
   std::string ParseCommand(const std::string& raw_cmd);
   void PublishStatus(const std::string& status);
+
+  void ExecuteJointTargetTask(
+      const std::map<std::string, double>& target_joints,
+      const std::string& task_name);
+
+  void ExecuteNamedPoseTask(const std::string& target_pose_name);
+
+  void GripperNamedTask(const std::string& target_name);
 
   enum class ApprovalState : int { WAITING, APPROVED, REJECTED };
 
@@ -82,4 +92,9 @@ class ElevatorPressTaskNode : public rclcpp::Node {
   geometry_msgs::msg::PoseArray latest_pose_array_;
   nlohmann::json latest_buttons_info_;
   std::mutex vision_mutex_;
+  std::shared_ptr<moveit::planning_interface::MoveGroupInterface>
+      move_group_ptr_;
+
+  std::shared_ptr<moveit::planning_interface::MoveGroupInterface>
+      gripper_group_ptr_;
 };

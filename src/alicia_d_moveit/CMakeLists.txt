@@ -19,7 +19,7 @@ install(FILES .setup_assistant DESTINATION share/${PROJECT_NAME})
 
 # Install Python scripts
 install(PROGRAMS
-  scripts/move_alicia.py
+  # scripts/move_alicia.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

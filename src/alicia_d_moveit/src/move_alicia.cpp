@@ -29,7 +29,8 @@ int main(int argc, char** argv) {
   // Instantiate the MoveGroupInterface
   using moveit::planning_interface::MoveGroupInterface;
   MoveGroupInterface move_group(node, "Alicia");
-
+  move_group.setMaxVelocityScalingFactor(0.8);
+  move_group.setMaxAccelerationScalingFactor(0.8);
   // Set the target pose based on the name defined in the SRDF
   RCLCPP_INFO(node->get_logger(), "Planning to move to pose: '%s'...",
               target_pose.c_str());

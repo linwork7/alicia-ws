@@ -15,17 +15,19 @@ elevator_press_mtc_node:
     world_frame: "base_link"
     home_posture_name: "home"
 
-    # --- MTC 运动学与几何参数 ---
-    cartesian_max_velocity: 0.05   # 笛卡尔直线运动最大速度比例
-    cartesian_step_size: 0.005    # 插补步长 5mm
-    approach_offset_dist: 0.02    # 停在button按键前方 3cm 处
-    press_distance: 0.025          # 向前戳的距离 (确保按下)
-    retreat_distance: -0.04       # 撤回，留出安全空间
+    # --- MTC kinematics
+    cartesian_max_velocity: 0.4
+    cartesian_step_size: 0.01
+    approach_offset_dist: 0.03
+    press_distance: 0.025
+    retreat_distance: -0.04
+
+    button_compensation_xyz: [0.0, 0.0, 0.015]
 
     # static environment
     front_box_dimensions: [0.3, 0.8, 0.5]
     front_box_position: [0.4, 0.0, 0.25]
 
-    # 底部台架：假设机械臂安装在一个 1m x 1m，高 0.6m 的台子上
+    # base stand static environment
     base_stand_dimensions: [0.5, 0.5, 0.3]
-    base_stand_position: [0.0, 0.0, -0.155] # 中心下沉一半高度，让台子顶部刚好对齐 Z=0
+    base_stand_position: [0.0, 0.0, -0.155]
