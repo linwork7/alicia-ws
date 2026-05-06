@@ -347,11 +347,17 @@ void ElevatorPressTaskNode::VisualizeButton() {
 void ElevatorPressTaskNode::SetupTask() {
   if (!has_valid_pose_.load()) return;
 
-  task_ = mtc::Task("press_button_task");
-  task_.setRobotModel(robot_model_);
+  if (task_ptr_) {
+    std::thread([](std::unique_ptr<mtc::Task> /*old_task*/) {},
+                std::move(task_ptr_))
+        .detach();
+  }
+
+  task_ptr_ = std::make_unique<mtc::Task>("press_button_task");
+  task_ptr_->setRobotModel(robot_model_);
 
   std::map<std::string, double> filtered_joints;
-  const auto& joint_names = task_.getRobotModel()
+  const auto& joint_names = task_ptr_->getRobotModel()
                                 ->getJointModelGroup("Alicia")
                                 ->getActiveJointModelNames();
 
@@ -376,7 +382,7 @@ void ElevatorPressTaskNode::SetupTask() {
   double press_dist = this->get_parameter("press_distance").as_double();
   double retreat_dist = this->get_parameter("retreat_distance").as_double();
 
-  task_.add(std::make_unique<mtc::stages::CurrentState>("Current State"));
+  task_ptr_->add(std::make_unique<mtc::stages::CurrentState>("Current State"));
 
   // --- Approach ---
   auto approach = std::make_unique<mtc::stages::MoveTo>("Approach Button",
@@ -449,7 +455,7 @@ void ElevatorPressTaskNode::SetupTask() {
   debug_pose_pub_->publish(target_pose);
 
   approach->setGoal(target_pose);
-  task_.add(std::move(approach));
+  task_ptr_->add(std::move(approach));
 
   // --- Press ---
   auto press =
@@ -462,7 +468,7 @@ void ElevatorPressTaskNode::SetupTask() {
   press_vec.vector.y = 0.0;
   press_vec.vector.z = press_dist;
   press->setDirection(press_vec);
-  task_.add(std::move(press));
+  task_ptr_->add(std::move(press));
 
   // --- Retreat ---
   auto retreat = std::make_unique<mtc::stages::MoveRelative>(
@@ -475,7 +481,7 @@ void ElevatorPressTaskNode::SetupTask() {
   retreat_vec.vector.y = 0.0;
   retreat_vec.vector.z = retreat_dist;
   retreat->setDirection(retreat_vec);
-  task_.add(std::move(retreat));
+  task_ptr_->add(std::move(retreat));
 
   // return to initial
   if (!filtered_joints.empty()) {
@@ -483,22 +489,27 @@ void ElevatorPressTaskNode::SetupTask() {
         "Return to Initial Posture", pipeline_planner_);
     return_to_initial->setGroup(arm_group);
     return_to_initial->setGoal(filtered_joints);
-    task_.add(std::move(return_to_initial));
+    task_ptr_->add(std::move(return_to_initial));
   }
 }
 
 void ElevatorPressTaskNode::DoTask() {
+  if (!task_ptr_) {
+    RCLCPP_ERROR(this->get_logger(), "Fatal: task_ptr_ is null!");
+    PublishStatus("fail");
+    return;
+  }
+
   try {
-    task_.init();
+    task_ptr_->init();
 
     RCLCPP_INFO(this->get_logger(), "Task initialized, planning...");
 
-    if (task_.plan(10)) {
+    if (task_ptr_->plan(10)) {
       RCLCPP_INFO(this->get_logger(), "MTC planning succeeded!");
 
-      // 1. 提取并发布轨迹到 RViz
-      auto& best_solution = *task_.solutions().front();
-      task_.introspection().publishSolution(best_solution);
+      auto& best_solution = *task_ptr_->solutions().front();
+      task_ptr_->introspection().publishSolution(best_solution);
 
       bool require_approval =
           this->get_parameter("require_human_approval").as_bool();
@@ -526,7 +537,7 @@ void ElevatorPressTaskNode::DoTask() {
       }
 
       RCLCPP_INFO(this->get_logger(), "Executing the trajectory...");
-      auto result = task_.execute(best_solution);
+      auto result = task_ptr_->execute(best_solution);
 
       if (result.val == moveit_msgs::msg::MoveItErrorCodes::SUCCESS) {
         RCLCPP_INFO(this->get_logger(),
@@ -534,11 +545,43 @@ void ElevatorPressTaskNode::DoTask() {
         PublishStatus("success");
       } else {
         RCLCPP_ERROR(this->get_logger(),
-                     "Task execution failed during movement.");
+                     "Task execution failed during movement. Initiating "
+                     "recovery sequence.");
+
+        // Execute synchronous recovery to home_pose
+        if (move_group_ptr_) {
+          RCLCPP_INFO(this->get_logger(),
+                      "Planning recovery trajectory to home_pose...");
+
+          move_group_ptr_->clearPoseTargets();
+          move_group_ptr_->setNamedTarget("home_pose");
+
+          moveit::planning_interface::MoveGroupInterface::Plan recovery_plan;
+          if (move_group_ptr_->plan(recovery_plan) ==
+              moveit::core::MoveItErrorCode::SUCCESS) {
+            auto rec_result = move_group_ptr_->execute(recovery_plan);
+            if (rec_result == moveit::core::MoveItErrorCode::SUCCESS) {
+              GripperNamedTask("close");
+              RCLCPP_INFO(this->get_logger(),
+                          "Recovery to home_pose succeeded.");
+            } else {
+              RCLCPP_ERROR(this->get_logger(),
+                           "Recovery execution failed! Manual intervention may "
+                           "be required.");
+            }
+          } else {
+            RCLCPP_ERROR(this->get_logger(),
+                         "Recovery planning failed! Manual intervention may be "
+                         "required.");
+          }
+        }
+
         PublishStatus("fail");
       }
 
     } else {
+      // If planning fails, the robot hasn't moved yet. No recovery move is
+      // needed.
       RCLCPP_ERROR(this->get_logger(), "MTC planning failed.");
       PublishStatus("fail");
     }
@@ -547,7 +590,7 @@ void ElevatorPressTaskNode::DoTask() {
     RCLCPP_ERROR_STREAM(this->get_logger(),
                         "Initialization failed: " << e.what());
 
-    task_.printState();
+    task_ptr_->printState();
     PublishStatus("fail");
   } catch (const std::exception& e) {
     RCLCPP_ERROR_STREAM(this->get_logger(), "Unexpected error: " << e.what());

@@ -56,7 +56,8 @@ class ElevatorPressTaskNode : public rclcpp::Node {
   enum class ApprovalState : int { WAITING, APPROVED, REJECTED };
 
  public:
-  mtc::Task task_;
+  //   mtc::Task task_;
+  std::unique_ptr<mtc::Task> task_ptr_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr debug_pose_pub_;
   rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr
       button_marker_pub_;
