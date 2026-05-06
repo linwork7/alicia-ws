@@ -83,10 +83,10 @@ ElevatorPressTaskNode::ElevatorPressTaskNode(const rclcpp::NodeOptions& options)
   std::string cmd_topic = this->declare_parameter<std::string>(
       "command_topic", "/move_to_base_cmd");
 
-  targets_sub_ = this->create_subscription<geometry_msgs::msg::PoseArray>(
-      target_topic, 10,
-      std::bind(&ElevatorPressTaskNode::PoseArrayCallback, this,
-                std::placeholders::_1));
+  // targets_sub_ = this->create_subscription<geometry_msgs::msg::PoseArray>(
+  //     target_topic, 10,
+  //     std::bind(&ElevatorPressTaskNode::PoseArrayCallback, this,
+  //               std::placeholders::_1));
   vision_sub_ = this->create_subscription<std_msgs::msg::String>(
       vision_topic, 10,
       std::bind(&ElevatorPressTaskNode::VisionInfoCallback, this,
@@ -212,8 +212,8 @@ void ElevatorPressTaskNode::InitPlanners() {
 
   pipeline_planner_->setProperty("robot_model", robot_model_);
 
-  pipeline_planner_->setProperty("max_velocity_scaling_factor", 0.3);
-  pipeline_planner_->setProperty("max_acceleration_scaling_factor", 0.3);
+  pipeline_planner_->setProperty("max_velocity_scaling_factor", 0.5);
+  pipeline_planner_->setProperty("max_acceleration_scaling_factor", 1.0);
   double max_velocity =
       this->get_parameter("cartesian_max_velocity").as_double();
   double step_size = this->get_parameter("cartesian_step_size").as_double();
@@ -224,6 +224,27 @@ void ElevatorPressTaskNode::InitPlanners() {
   cartesian_planner_->setStepSize(step_size);
 
   RCLCPP_INFO(this->get_logger(), "MTC Solvers initialized successfully.");
+
+  RCLCPP_INFO(this->get_logger(), "Initializing MoveGroupInterface...");
+
+  move_group_ptr_ =
+      std::make_shared<moveit::planning_interface::MoveGroupInterface>(
+          this->shared_from_this(),
+          this->get_parameter("arm_group").as_string());
+
+  move_group_ptr_->setMaxVelocityScalingFactor(0.8);
+  move_group_ptr_->setMaxAccelerationScalingFactor(0.8);
+
+  RCLCPP_INFO(this->get_logger(),
+              "MoveGroupInterface and MTC Solvers initialized successfully.");
+
+  std::string gripper_group_name =
+      this->declare_parameter<std::string>("gripper_group", "Gripper");
+  gripper_group_ptr_ =
+      std::make_shared<moveit::planning_interface::MoveGroupInterface>(
+          this->shared_from_this(), gripper_group_name);
+  gripper_group_ptr_->setMaxVelocityScalingFactor(1.0);
+  gripper_group_ptr_->setMaxAccelerationScalingFactor(1.0);
 }
 
 void ElevatorPressTaskNode::InitStaticEnvironment() {
@@ -346,7 +367,6 @@ void ElevatorPressTaskNode::SetupTask() {
                 "No joint states received yet, cannot record initial posture!");
   }
 
-  // 1. 读取参数服务器上的配置
   const std::string arm_group = this->get_parameter("arm_group").as_string();
   const std::string ee_link = this->get_parameter("ee_link").as_string();
   const std::string world_frame =
@@ -355,8 +375,6 @@ void ElevatorPressTaskNode::SetupTask() {
   double offset_dist = this->get_parameter("approach_offset_dist").as_double();
   double press_dist = this->get_parameter("press_distance").as_double();
   double retreat_dist = this->get_parameter("retreat_distance").as_double();
-
-  // 2. 初始化规划器
 
   task_.add(std::make_unique<mtc::stages::CurrentState>("Current State"));
 
@@ -370,7 +388,30 @@ void ElevatorPressTaskNode::SetupTask() {
   target_pose.header.frame_id = world_frame;
 
   Eigen::Vector3d button_pos = latest_button_pose_.translation();
-  button_pos.z() += 0.015;
+
+  std::vector<double> comp_xyz;
+  try {
+    comp_xyz = this->get_parameter("button_compensation_xyz").as_double_array();
+  } catch (const rclcpp::exceptions::ParameterNotDeclaredException& e) {
+    comp_xyz = {0.0, 0.0, 0.015};
+    RCLCPP_WARN(this->get_logger(),
+                "Parameter 'button_compensation_xyz' not found, using default: "
+                "[0, 0, 0.015]");
+  }
+
+  if (comp_xyz.size() >= 3) {
+    button_pos.x() += comp_xyz[0];
+    button_pos.y() += comp_xyz[1];
+    button_pos.z() += comp_xyz[2];
+    RCLCPP_INFO(this->get_logger(),
+                "Applied XYZ compensation: [%.3f, %.3f, %.3f]", comp_xyz[0],
+                comp_xyz[1], comp_xyz[2]);
+  } else {
+    RCLCPP_WARN(
+        this->get_logger(),
+        "Invalid 'button_compensation_xyz' size, skipping compensation.");
+  }
+
   // 1. 确定 EE 的 Z 轴：必须与按钮法线相反，指向墙面
   Eigen::Vector3d panel_normal =
       latest_button_pose_.linear() * Eigen::Vector3d::UnitZ();
@@ -548,8 +589,61 @@ void ElevatorPressTaskNode::VisionInfoCallback(
     const std_msgs::msg::String::SharedPtr msg) {
   if (is_busy_.load()) return;
   std::lock_guard<std::mutex> lock(vision_mutex_);
+
   try {
     latest_buttons_info_ = json::parse(msg->data);
+
+    latest_pose_array_.poses.clear();
+
+    if (latest_buttons_info_.contains("detections") &&
+        latest_buttons_info_["detections"].is_array()) {
+      for (const auto& det : latest_buttons_info_["detections"]) {
+        geometry_msgs::msg::Pose pose;
+
+        if (det.contains("base_pose")) {
+          auto bp = det["base_pose"];
+          pose.position.x = bp.value("x", 0.0);
+          pose.position.y = bp.value("y", 0.0);
+          pose.position.z = bp.value("z", 0.0);
+
+          if (bp.contains("qw")) {
+            pose.orientation.x = bp.value("qx", 0.0);
+            pose.orientation.y = bp.value("qy", 0.0);
+            pose.orientation.z = bp.value("qz", 0.0);
+            pose.orientation.w = bp.value("qw", 1.0);
+          } else {
+            Eigen::Vector3d pos(pose.position.x, pose.position.y,
+                                pose.position.z);
+
+            Eigen::Vector3d z_axis(-pos.x(), -pos.y(), 0.0);
+
+            if (z_axis.norm() < 1e-4) {
+              z_axis = Eigen::Vector3d(-1.0, 0.0, 0.0);
+            } else {
+              z_axis.normalize();
+            }
+
+            Eigen::Vector3d x_axis(0.0, 0.0, 1.0);
+
+            Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+
+            Eigen::Matrix3d rot_mat;
+            rot_mat.col(0) = x_axis;
+            rot_mat.col(1) = y_axis;
+            rot_mat.col(2) = z_axis;
+
+            Eigen::Quaterniond q_final(rot_mat);
+            q_final.normalize();
+            pose.orientation.w = q_final.w();
+            pose.orientation.x = q_final.x();
+            pose.orientation.y = q_final.y();
+            pose.orientation.z = q_final.z();
+          }
+        }
+
+        latest_pose_array_.poses.push_back(pose);
+      }
+    }
   } catch (const std::exception& e) {
     RCLCPP_DEBUG(this->get_logger(), "JSON parse error: %s", e.what());
   }
@@ -576,6 +670,30 @@ void ElevatorPressTaskNode::CommandCallback(
   }
 
   std::string target_label = ParseCommand(msg->data);
+
+  if (target_label == "home_pose" || target_label == "go up") {
+    ExecuteNamedPoseTask("home_pose");
+    return;
+  } else if (target_label == "outdoor_panel_pose" ||
+             target_label == "outdoor_panel") {
+    ExecuteNamedPoseTask("outdoor_panel_pose");
+    return;
+  } else if (target_label.find("joint1_deg") == 0) {
+    try {
+      double j1_deg = std::stod(target_label.substr(11));
+
+      std::map<std::string, double> single_joint = {
+          {"Joint1", j1_deg * M_PI / 180.0}};
+
+      ExecuteJointTargetTask(single_joint, "adjust_joint_1");
+      return;
+    } catch (...) {
+      RCLCPP_ERROR(this->get_logger(), "Failed to parse joint1_deg value.");
+      PublishStatus("fail");
+      return;
+    }
+  }
+
   geometry_msgs::msg::Pose target_pose;
   bool found = false;
 
@@ -626,14 +744,14 @@ void ElevatorPressTaskNode::CommandCallback(
       target_pose.orientation.w, target_pose.orientation.x,
       target_pose.orientation.y, target_pose.orientation.z);
 
-  if (std::abs(target_quat.w() - 1.0) < 1e-5 &&
-      target_quat.vec().norm() < 1e-5) {
-    Eigen::Matrix3d rotation_matrix;
-    rotation_matrix.col(0) = Eigen::Vector3d(0, 0, 1);
-    rotation_matrix.col(1) = Eigen::Vector3d(0, -1, 0);
-    rotation_matrix.col(2) = Eigen::Vector3d(-1, 0, 0);
-    target_quat = Eigen::Quaterniond(rotation_matrix);
-  }
+  // if (std::abs(target_quat.w() - 1.0) < 1e-5 &&
+  //     target_quat.vec().norm() < 1e-5) {
+  //   Eigen::Matrix3d rotation_matrix;
+  //   rotation_matrix.col(0) = Eigen::Vector3d(0, 0, 1);
+  //   rotation_matrix.col(1) = Eigen::Vector3d(0, -1, 0);
+  //   rotation_matrix.col(2) = Eigen::Vector3d(-1, 0, 0);
+  //   target_quat = Eigen::Quaterniond(rotation_matrix);
+  // }
 
   latest_button_pose_ = Eigen::Translation3d(target_xyz) * target_quat;
   has_valid_pose_.store(true);
@@ -645,13 +763,137 @@ void ElevatorPressTaskNode::CommandCallback(
   if (enable_button_vis) VisualizeButton();
 
   std::thread([this]() {
-    SetupTask();
-    has_valid_task_.store(true);
-    DoTask();
+    try {
+      SetupTask();
+      has_valid_task_.store(true);
+      DoTask();
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(this->get_logger(), "Fatal Exception in Task Thread: %s",
+                   e.what());
+      PublishStatus("fail");
+    } catch (...) {
+      RCLCPP_ERROR(this->get_logger(),
+                   "Unknown Fatal Exception in Task Thread!");
+      PublishStatus("fail");
+    }
+
     is_busy_.store(false);
     has_valid_pose_.store(false);
     has_valid_task_.store(false);
   }).detach();
+}
+
+void ElevatorPressTaskNode::ExecuteJointTargetTask(
+    const std::map<std::string, double>& target_joints,
+    const std::string& task_name) {
+  is_busy_.store(true);
+  PublishStatus("executing");
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Starting MoveGroup joint task: " << task_name);
+
+  std::thread([this, target_joints, task_name]() {
+    try {
+      if (!move_group_ptr_) {
+        RCLCPP_ERROR(this->get_logger(),
+                     "MoveGroupInterface is not initialized!");
+        PublishStatus("fail");
+        is_busy_.store(false);
+        return;
+      }
+
+      move_group_ptr_->clearPoseTargets();
+      move_group_ptr_->setJointValueTarget(target_joints);
+
+      moveit::planning_interface::MoveGroupInterface::Plan my_plan;
+      bool success = (move_group_ptr_->plan(my_plan) ==
+                      moveit::core::MoveItErrorCode::SUCCESS);
+
+      if (success) {
+        RCLCPP_INFO(this->get_logger(), "MoveGroup planning succeeded for: %s",
+                    task_name.c_str());
+
+        auto result = move_group_ptr_->execute(my_plan);
+
+        if (result == moveit::core::MoveItErrorCode::SUCCESS) {
+          RCLCPP_INFO(this->get_logger(), "MoveGroup execution succeeded.");
+          PublishStatus("success");
+        } else {
+          RCLCPP_ERROR(this->get_logger(), "MoveGroup execution failed.");
+          PublishStatus("fail");
+        }
+      } else {
+        RCLCPP_ERROR(this->get_logger(), "MoveGroup planning failed.");
+        PublishStatus("fail");
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR_STREAM(this->get_logger(),
+                          "MoveGroup thread threw an exception: " << e.what());
+      PublishStatus("fail");
+    } catch (...) {
+      RCLCPP_ERROR(this->get_logger(),
+                   "Unknown fatal error in MoveGroup thread!");
+      PublishStatus("fail");
+    }
+
+    is_busy_.store(false);
+  }).detach();
+}
+
+void ElevatorPressTaskNode::ExecuteNamedPoseTask(
+    const std::string& target_pose_name) {
+  is_busy_.store(true);
+  PublishStatus("executing");
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Starting MoveGroup task for pose: " << target_pose_name);
+
+  std::thread([this, target_pose_name]() {
+    try {
+      move_group_ptr_->setNamedTarget(target_pose_name);
+
+      moveit::planning_interface::MoveGroupInterface::Plan my_plan;
+      bool success = (move_group_ptr_->plan(my_plan) ==
+                      moveit::core::MoveItErrorCode::SUCCESS);
+
+      if (success) {
+        RCLCPP_INFO(this->get_logger(), "Plan found for %s. Executing...",
+                    target_pose_name.c_str());
+
+        auto exec_result = move_group_ptr_->execute(my_plan);
+        if (exec_result == moveit::core::MoveItErrorCode::SUCCESS) {
+          if (target_pose_name == "home_pose") {
+            GripperNamedTask("close");
+          }
+          PublishStatus("success");
+        } else {
+          PublishStatus("fail");
+        }
+      } else {
+        PublishStatus("fail");
+      }
+    } catch (const std::exception& e) {
+      RCLCPP_ERROR(this->get_logger(), "Exception in MoveGroup thread: %s",
+                   e.what());
+      PublishStatus("fail");
+    }
+
+    is_busy_.store(false);
+  }).detach();
+}
+
+void ElevatorPressTaskNode::GripperNamedTask(const std::string& target_name) {
+  RCLCPP_INFO_STREAM(this->get_logger(),
+                     "Executing Gripper task: " << target_name);
+
+  gripper_group_ptr_->setNamedTarget(target_name);
+
+  moveit::planning_interface::MoveGroupInterface::Plan gripper_plan;
+  if (gripper_group_ptr_->plan(gripper_plan) ==
+      moveit::core::MoveItErrorCode::SUCCESS) {
+    gripper_group_ptr_->execute(gripper_plan);
+    RCLCPP_INFO(this->get_logger(), "Gripper closed successfully.");
+  } else {
+    RCLCPP_WARN(this->get_logger(), "Failed to plan gripper closing.");
+  }
 }
 
 int main(int argc, char** argv) {

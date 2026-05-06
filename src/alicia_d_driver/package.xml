@@ -18,7 +18,9 @@
   <depend>serial_driver</depend>
   <depend>std_msgs</depend>
   <depend>sensor_msgs</depend>
-  
+  <depend>orocos_kdl</depend>
+  <depend>kdl_parser</depend>
+  <depend>eigen</depend>
   <!-- System dependencies -->
   <depend>libserial-dev</depend>
 

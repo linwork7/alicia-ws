@@ -15,6 +15,8 @@ set(HW_IF_INCLUDE_DEPENDS
   hardware_interface
   rclcpp
   rclcpp_lifecycle
+  kdl_parser
+  orocos_kdl
 )
 
 set(NODE_INCLUDE_DEPENDS
@@ -22,6 +24,10 @@ set(NODE_INCLUDE_DEPENDS
   std_msgs
   sensor_msgs
 )
+
+# find_package(orocos_kdl REQUIRED)
+# find_package(kdl_parser REQUIRED)
+# find_package(Eigen3 REQUIRED)
 
 find_package(ament_cmake REQUIRED)
 find_package(PkgConfig REQUIRED)
@@ -70,6 +76,7 @@ ament_target_dependencies(alicia_d_hardware_interface PUBLIC
 target_link_libraries(alicia_d_hardware_interface PUBLIC
   serial_communicator_lib
   alicia_d_data_parser_control_lib
+  Eigen3::Eigen
 )
 
 # Build the data parser control library

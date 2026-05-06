@@ -111,21 +111,21 @@ def launch_setup(context, *args, **kwargs):
         "moveit.rviz"
     ])
     
-    # rviz_node = Node(
-    #     package="rviz2",
-    #     executable="rviz2",
-    #     name="rviz2",
-    #     output="log",
-    #     arguments=["-d", rviz_config_file],
-    #     parameters=[
-    #         moveit_config.robot_description,
-    #         moveit_config.robot_description_semantic,
-    #         moveit_config.robot_description_kinematics,
-    #         moveit_config.planning_pipelines,
-    #         moveit_config.joint_limits,
-    #     ],
-    #     prefix=['taskset -c 2'],
-    # )
+    rviz_node = Node(
+        package="rviz2",
+        executable="rviz2",
+        name="rviz2",
+        output="log",
+        arguments=["-d", rviz_config_file],
+        parameters=[
+            moveit_config.robot_description,
+            moveit_config.robot_description_semantic,
+            moveit_config.robot_description_kinematics,
+            moveit_config.planning_pipelines,
+            moveit_config.joint_limits,
+        ],
+        prefix=['taskset -c 2'],
+    )
     
     # Robot state publisher
     robot_state_publisher = Node(
@@ -167,7 +167,7 @@ def launch_setup(context, *args, **kwargs):
         delay_arm_controller_spawner,
         delay_gripper_controller_spawner,
         delay_move_group,
-        # rviz_node,
+        rviz_node,
     ]
     
     return nodes_to_start

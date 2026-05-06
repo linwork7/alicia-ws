@@ -56,6 +56,22 @@
         <joint name="Joint5" value="0.77466"/>
         <joint name="Joint6" value="0.0"/>
     </group_state>
+    <group_state name="home_pose" group="Alicia">
+        <joint name="Joint1" value="-0.3665" />
+        <joint name="Joint2" value="-0.1396" />
+        <joint name="Joint3" value="-0.3316" />
+        <joint name="Joint4" value="0.3191" />
+        <joint name="Joint5" value="1.3035" />
+        <joint name="Joint6" value="-0.0349" />
+    </group_state>
+    <group_state name="outdoor_panel_pose" group="Alicia">
+        <joint name="Joint1" value="0.0" />
+        <joint name="Joint2" value="0.2577" />
+        <joint name="Joint3" value="-0.2976" />
+        <joint name="Joint4" value="0.0" />
+        <joint name="Joint5" value="1.3131" />
+        <joint name="Joint6" value="0.0" />
+    </group_state>
     <group_state name="open" group="Gripper">
         <joint name="Gripper" value="0"/>
     </group_state>
