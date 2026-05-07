@@ -16,6 +16,8 @@ elevator_press_mtc_node:
     home_posture_name: "home"
 
     # --- MTC kinematics
+    ompl_scale_factor: 0.7
+    ompl_acc_factor: 1.0
     cartesian_max_velocity: 0.4
     cartesian_step_size: 0.01
     approach_offset_dist: 0.03

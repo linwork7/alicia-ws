@@ -4,6 +4,7 @@
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/pipeline_planner.h>
 #include <moveit/task_constructor/stages/current_state.h>
+#include <moveit/task_constructor/stages/fixed_state.h>
 #include <moveit/task_constructor/stages/move_relative.h>
 #include <moveit/task_constructor/stages/move_to.h>
 
@@ -212,8 +213,14 @@ void ElevatorPressTaskNode::InitPlanners() {
 
   pipeline_planner_->setProperty("robot_model", robot_model_);
 
-  pipeline_planner_->setProperty("max_velocity_scaling_factor", 0.5);
-  pipeline_planner_->setProperty("max_acceleration_scaling_factor", 1.0);
+  double ompl_scale_factor =
+      this->get_parameter("ompl_scale_factor").as_double();
+  double ompl_acc_factor = this->get_parameter("ompl_acc_factor").as_double();
+
+  pipeline_planner_->setProperty("max_velocity_scaling_factor",
+                                 ompl_scale_factor);
+  pipeline_planner_->setProperty("max_acceleration_scaling_factor",
+                                 ompl_acc_factor);
   double max_velocity =
       this->get_parameter("cartesian_max_velocity").as_double();
   double step_size = this->get_parameter("cartesian_step_size").as_double();
@@ -245,10 +252,28 @@ void ElevatorPressTaskNode::InitPlanners() {
           this->shared_from_this(), gripper_group_name);
   gripper_group_ptr_->setMaxVelocityScalingFactor(1.0);
   gripper_group_ptr_->setMaxAccelerationScalingFactor(1.0);
+
+  RCLCPP_INFO(this->get_logger(),
+              "Starting persistent PlanningSceneMonitor...");
+  psm_ptr_ = std::make_shared<planning_scene_monitor::PlanningSceneMonitor>(
+      this->shared_from_this(), "robot_description");
+
+  if (psm_ptr_->getPlanningScene()) {
+    std::string joint_topic =
+        this->get_parameter("joint_state_topic").as_string();
+    psm_ptr_->startStateMonitor(joint_topic);
+    psm_ptr_->startSceneMonitor();
+    psm_ptr_->startWorldGeometryMonitor();
+    RCLCPP_INFO(this->get_logger(),
+                "PSM started successfully. Scene cached in memory.");
+  } else {
+    RCLCPP_ERROR(this->get_logger(), "Failed to start PSM!");
+  }
 }
 
 void ElevatorPressTaskNode::InitStaticEnvironment() {
-  moveit::planning_interface::PlanningSceneInterface psi;
+  psi_ptr_ =
+      std::make_shared<moveit::planning_interface::PlanningSceneInterface>();
   std::vector<moveit_msgs::msg::CollisionObject> objects;
   const std::string world_frame =
       this->get_parameter("world_frame").as_string();
@@ -303,7 +328,7 @@ void ElevatorPressTaskNode::InitStaticEnvironment() {
   base_stand.operation = base_stand.ADD;
   objects.push_back(base_stand);
 
-  psi.applyCollisionObjects(objects);
+  psi_ptr_->applyCollisionObjects(objects);
   RCLCPP_INFO(
       this->get_logger(),
       "Static environment (front box & base stand) added to Planning Scene.");
@@ -344,7 +369,7 @@ void ElevatorPressTaskNode::VisualizeButton() {
               "Visual marker published! (No collision effect)");
 }
 
-void ElevatorPressTaskNode::SetupTask() {
+void ElevatorPressTaskNode::SetupTask(const std::string& custom_return_pose) {
   if (!has_valid_pose_.load()) return;
 
   if (task_ptr_) {
@@ -382,7 +407,22 @@ void ElevatorPressTaskNode::SetupTask() {
   double press_dist = this->get_parameter("press_distance").as_double();
   double retreat_dist = this->get_parameter("retreat_distance").as_double();
 
-  task_ptr_->add(std::make_unique<mtc::stages::CurrentState>("Current State"));
+  auto current_state_stage =
+      std::make_unique<mtc::stages::FixedState>("Current State");
+
+  if (psm_ptr_) {
+    planning_scene_monitor::LockedPlanningSceneRO ls(psm_ptr_);
+
+    planning_scene::PlanningScenePtr scene_copy =
+        planning_scene::PlanningScene::clone(ls);
+
+    current_state_stage->setState(scene_copy);
+  } else {
+    RCLCPP_ERROR(this->get_logger(),
+                 "PSM is not initialized! This should never happen.");
+  }
+
+  task_ptr_->add(std::move(current_state_stage));
 
   // --- Approach ---
   auto approach = std::make_unique<mtc::stages::MoveTo>("Approach Button",
@@ -483,13 +523,51 @@ void ElevatorPressTaskNode::SetupTask() {
   retreat->setDirection(retreat_vec);
   task_ptr_->add(std::move(retreat));
 
-  // return to initial
-  if (!filtered_joints.empty()) {
-    auto return_to_initial = std::make_unique<mtc::stages::MoveTo>(
-        "Return to Initial Posture", pipeline_planner_);
-    return_to_initial->setGroup(arm_group);
-    return_to_initial->setGoal(filtered_joints);
-    task_ptr_->add(std::move(return_to_initial));
+  /// return stage.
+  std::string return_pose_name = custom_return_pose;
+  if (return_pose_name.empty()) {
+    try {
+      return_pose_name = this->get_parameter("return_pose_name").as_string();
+    } catch (...) {
+      return_pose_name = "";
+    }
+  }
+
+  if (!return_pose_name.empty() || !filtered_joints.empty()) {
+    auto return_stage = std::make_unique<mtc::stages::MoveTo>(
+        "Return to Posture", pipeline_planner_);
+    return_stage->setGroup(arm_group);
+
+    if (!return_pose_name.empty()) {
+      bool pose_exists = false;
+      if (move_group_ptr_) {
+        const std::vector<std::string>& named_targets =
+            move_group_ptr_->getNamedTargets();
+        pose_exists = (std::find(named_targets.begin(), named_targets.end(),
+                                 return_pose_name) != named_targets.end());
+      }
+
+      if (pose_exists) {
+        RCLCPP_INFO(this->get_logger(),
+                    "MTC Task: Return goal set to named pose '%s'",
+                    return_pose_name.c_str());
+        return_stage->setGoal(return_pose_name);
+      } else {
+        RCLCPP_WARN(this->get_logger(),
+                    "MTC Task: Named pose '%s' NOT FOUND in SRDF! Falling back "
+                    "to initial joints.",
+                    return_pose_name.c_str());
+        return_stage->setGoal(filtered_joints);
+      }
+
+    } else {
+      RCLCPP_INFO(
+          this->get_logger(),
+          "MTC Task: No named pose provided, returning to initial joints.");
+      return_stage->setGoal(filtered_joints);
+    }
+
+    task_ptr_->add(std::move(return_stage));
   }
 }
 
@@ -505,7 +583,7 @@ void ElevatorPressTaskNode::DoTask() {
 
     RCLCPP_INFO(this->get_logger(), "Task initialized, planning...");
 
-    if (task_ptr_->plan(10)) {
+    if (task_ptr_->plan(1)) {
       RCLCPP_INFO(this->get_logger(), "MTC planning succeeded!");
 
       auto& best_solution = *task_ptr_->solutions().front();
@@ -712,7 +790,25 @@ void ElevatorPressTaskNode::CommandCallback(
     return;
   }
 
-  std::string target_label = ParseCommand(msg->data);
+  std::string token = ParseCommand(msg->data);
+  std::string target_label = token;
+  std::string custom_return_pose = "";
+
+  if (token.find("joint1_deg") == std::string::npos) {
+    size_t space_pos = token.find(' ');
+    if (space_pos != std::string::npos) {
+      target_label = token.substr(0, space_pos);
+      custom_return_pose = token.substr(space_pos + 1);
+
+      custom_return_pose.erase(0,
+                               custom_return_pose.find_first_not_of(" \t\r\n"));
+      custom_return_pose.erase(custom_return_pose.find_last_not_of(" \t\r\n") +
+                               1);
+
+      RCLCPP_INFO(this->get_logger(), "Parsed dynamic return pose: '%s'",
+                  custom_return_pose.c_str());
+    }
+  }
 
   RCLCPP_INFO_STREAM(
       this->get_logger(),
@@ -815,9 +911,9 @@ void ElevatorPressTaskNode::CommandCallback(
   this->get_parameter("enable_button_visualization", enable_button_vis);
   if (enable_button_vis) VisualizeButton();
 
-  std::thread([this]() {
+  std::thread([this, custom_return_pose]() {
     try {
-      SetupTask();
+      SetupTask(custom_return_pose);
       has_valid_task_.store(true);
       DoTask();
     } catch (const std::exception& e) {

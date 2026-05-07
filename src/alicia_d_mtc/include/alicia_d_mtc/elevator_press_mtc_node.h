@@ -1,6 +1,8 @@
 #pragma once
 
 #include <moveit/move_group_interface/move_group_interface.h>
+#include <moveit/planning_scene_interface/planning_scene_interface.h>
+#include <moveit/planning_scene_monitor/planning_scene_monitor.h>
 #include <moveit/robot_model_loader/robot_model_loader.h>
 #include <moveit/task_constructor/solvers/cartesian_path.h>
 #include <moveit/task_constructor/solvers/pipeline_planner.h>
@@ -35,7 +37,7 @@ class ElevatorPressTaskNode : public rclcpp::Node {
 
   void InitPlanners();
   void InitStaticEnvironment();
-  void SetupTask();
+  void SetupTask(const std::string& custom_return_pose = "");
   void DoTask();
   void VisualizeButton();
 
@@ -98,4 +100,7 @@ class ElevatorPressTaskNode : public rclcpp::Node {
 
   std::shared_ptr<moveit::planning_interface::MoveGroupInterface>
       gripper_group_ptr_;
+
+  std::shared_ptr<moveit::planning_interface::PlanningSceneInterface> psi_ptr_;
+  planning_scene_monitor::PlanningSceneMonitorPtr psm_ptr_;
 };
