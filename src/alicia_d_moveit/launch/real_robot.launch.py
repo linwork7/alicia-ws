@@ -167,7 +167,7 @@ def launch_setup(context, *args, **kwargs):
         delay_arm_controller_spawner,
         delay_gripper_controller_spawner,
         delay_move_group,
-        rviz_node,
+        # rviz_node,
     ]
     
     return nodes_to_start
