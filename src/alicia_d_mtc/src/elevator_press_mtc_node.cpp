@@ -714,14 +714,24 @@ void ElevatorPressTaskNode::CommandCallback(
 
   std::string target_label = ParseCommand(msg->data);
 
-  if (target_label == "home_pose" || target_label == "go up") {
-    ExecuteNamedPoseTask("home_pose");
-    return;
-  } else if (target_label == "outdoor_panel_pose" ||
-             target_label == "outdoor_panel") {
-    ExecuteNamedPoseTask("outdoor_panel_pose");
-    return;
-  } else if (target_label.find("joint1_deg") == 0) {
+  RCLCPP_INFO_STREAM(
+      this->get_logger(),
+      "CommandCallback: " << target_label << ", raw data: " << msg->data);
+  if (move_group_ptr_) {
+    const std::vector<std::string>& named_targets =
+        move_group_ptr_->getNamedTargets();
+
+    if (std::find(named_targets.begin(), named_targets.end(), target_label) !=
+        named_targets.end()) {
+      RCLCPP_INFO(this->get_logger(),
+                  "Found named target '%s' in SRDF. Executing...",
+                  target_label.c_str());
+      ExecuteNamedPoseTask(target_label);
+      return;
+    }
+  }
+
+  if (target_label.find("joint1_deg") == 0) {
     try {
       double j1_deg = std::stod(target_label.substr(11));
 
@@ -748,14 +758,14 @@ void ElevatorPressTaskNode::CommandCallback(
       return;
     }
 
-    try {
-      size_t idx = std::stoul(target_label);
-      if (idx < latest_pose_array_.poses.size()) {
-        target_pose = latest_pose_array_.poses[idx];
-        found = true;
-      }
-    } catch (...) {
-    }
+    // try {
+    //   size_t idx = std::stoul(target_label);
+    //   if (idx < latest_pose_array_.poses.size()) {
+    //     target_pose = latest_pose_array_.poses[idx];
+    //     found = true;
+    //   }
+    // } catch (...) {
+    // }
 
     if (!found && latest_buttons_info_.contains("detections") &&
         latest_buttons_info_["detections"].is_array()) {
