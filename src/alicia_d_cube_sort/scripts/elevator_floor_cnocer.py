@@ -90,8 +90,13 @@ class ElevatorFloorYoloPriorityOpen(Node):
         self._side_split_x: Optional[float] = None
         self._priority_streak_side: Optional[str] = None
         self._priority_streak_count: int = 0
+        
+        # Publishers
         self.pub_info = self.create_publisher(String, self.info_topic, 10)
+        if self.show_image:
+            self.pub_image = self.create_publisher(Image, self.output_image_topic, 10)
 
+        # Subscriptions
         qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
@@ -99,19 +104,17 @@ class ElevatorFloorYoloPriorityOpen(Node):
         )
         self.create_subscription(Image, self.image_topic, self._on_image, qos)
         self.create_subscription(String, self.target_floor_topic, self._on_target_floor, 10)
+        
         if self.enable_floor_cmd_sub and self.floor_cmd_topic:
             self.create_subscription(String, self.floor_cmd_topic, self._on_floor_cmd, 10)
             self.get_logger().info(
                 f'Runtime floor updates: subscribe String "{self.floor_cmd_topic}" '
                 '(JSON current_floor+target_floor, or "cur tgt", or current=,target=)'
             )
-        if self.show_image and not os.environ.get("DISPLAY", "").strip():
-            self.get_logger().warn("DISPLAY unset, forcing show_image=false")
-            self.show_image = False
 
     def _declare_params(self) -> None:
-        # self.declare_parameter("image_topic", "/camera/camera/color/image_raw")
         self.declare_parameter("image_topic", "/image_raw")
+        self.declare_parameter("output_image_topic", "/elevator/annotated_image")
         self.declare_parameter("target_floor_topic", "/elevator/target_floor")
         self.declare_parameter("floor_cmd_topic", "/elevator/floor_cmd")
         self.declare_parameter("enable_floor_cmd_sub", True)
@@ -137,6 +140,7 @@ class ElevatorFloorYoloPriorityOpen(Node):
 
     def _load_params(self) -> None:
         self.image_topic = str(self.get_parameter("image_topic").value)
+        self.output_image_topic = str(self.get_parameter("output_image_topic").value)
         self.target_floor_topic = str(self.get_parameter("target_floor_topic").value)
         self.floor_cmd_topic = str(self.get_parameter("floor_cmd_topic").value or "").strip()
         self.enable_floor_cmd_sub = bool(self.get_parameter("enable_floor_cmd_sub").value)
@@ -643,8 +647,14 @@ class ElevatorFloorYoloPriorityOpen(Node):
                 f"reached={reached} open={self._open_side}{pr}"
             )
             cv2.putText(bgr, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 255, 0), 1)
-            cv2.imshow("elevator_floor_priority_open", bgr)
-            cv2.waitKey(1)
+            
+            # Convert back to ROS Image and publish
+            try:
+                annotated_msg = self.bridge.cv2_to_imgmsg(bgr, encoding="bgr8")
+                annotated_msg.header = msg.header # Preserve original timestamp and frame_id
+                self.pub_image.publish(annotated_msg)
+            except Exception as e:
+                self.get_logger().error(f"Failed to publish annotated image: {e}")
 
 
 def main(args=None) -> None:
@@ -655,8 +665,6 @@ def main(args=None) -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        if node.show_image:
-            cv2.destroyAllWindows()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
@@ -664,4 +672,3 @@ def main(args=None) -> None:
 
 if __name__ == "__main__":
     main()
-
