@@ -727,7 +727,37 @@ void ElevatorPressTaskNode::VisionInfoCallback(
           pose.position.y = bp.value("y", 0.0);
           pose.position.z = bp.value("z", 0.0);
 
-          if (bp.contains("qw")) {
+          if (bp.contains("nx") && bp.contains("ny") && bp.contains("nz")) {
+            Eigen::Vector3d z_axis(bp.value("nx", -1.0), bp.value("ny", 0.0),
+                                   bp.value("nz", 0.0));
+            if (z_axis.norm() > 1e-4) {
+              z_axis.normalize();
+            } else {
+              z_axis = Eigen::Vector3d(-1.0, 0.0, 0.0);
+            }
+
+            Eigen::Vector3d up_vector(0.0, 0.0, 1.0);
+
+            if (std::abs(z_axis.dot(up_vector)) > 0.99) {
+              up_vector = Eigen::Vector3d(0.0, 1.0, 0.0);
+            }
+
+            Eigen::Vector3d x_axis = up_vector.cross(z_axis).normalized();
+            Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
+
+            Eigen::Matrix3d rot_mat;
+            rot_mat.col(0) = x_axis;
+            rot_mat.col(1) = y_axis;
+            rot_mat.col(2) = z_axis;
+
+            Eigen::Quaterniond q_final(rot_mat);
+            q_final.normalize();
+            pose.orientation.w = q_final.w();
+            pose.orientation.x = q_final.x();
+            pose.orientation.y = q_final.y();
+            pose.orientation.z = q_final.z();
+
+          } else if (bp.contains("qw")) {
             pose.orientation.x = bp.value("qx", 0.0);
             pose.orientation.y = bp.value("qy", 0.0);
             pose.orientation.z = bp.value("qz", 0.0);
@@ -745,7 +775,6 @@ void ElevatorPressTaskNode::VisionInfoCallback(
             }
 
             Eigen::Vector3d x_axis(0.0, 0.0, 1.0);
-
             Eigen::Vector3d y_axis = z_axis.cross(x_axis).normalized();
 
             Eigen::Matrix3d rot_mat;

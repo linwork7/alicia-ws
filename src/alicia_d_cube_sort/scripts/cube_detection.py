@@ -243,18 +243,38 @@ class CubeDetector(Node):
     def _fit_plane_ransac(self,
                           points_3d: np.ndarray,
                           distance_threshold: float = 0.015,
-                          max_iterations: int = 500,
+                          max_iterations: int = 50,
                           inlier_ratio_threshold: float = 0.8):
         num_points = points_3d.shape[0]
         if num_points < 10:
             return None, None
 
+        max_sample_points = 1000
+        if num_points > max_sample_points:
+            sample_idx = np.random.choice(num_points,
+                                          max_sample_points,
+                                          replace=False)
+            ransac_points = points_3d[sample_idx]
+            ransac_num = max_sample_points
+        else:
+            ransac_points = points_3d
+            ransac_num = num_points
+
         best_inlier_mask = None
         max_inlier_count = 0
+        best_normal = None
+        best_p1 = None
 
-        for _ in range(max_iterations):
-            idx = np.random.choice(num_points, 3, replace=False)
-            p1, p2, p3 = points_3d[idx]
+        random_indices = np.random.randint(0,
+                                           ransac_num,
+                                           size=(max_iterations, 3))
+
+        for i in range(max_iterations):
+            idx = random_indices[i]
+            if idx[0] == idx[1] or idx[1] == idx[2] or idx[0] == idx[2]:
+                continue
+
+            p1, p2, p3 = ransac_points[idx]
 
             v1 = p2 - p1
             v2 = p3 - p1
@@ -265,7 +285,7 @@ class CubeDetector(Node):
                 continue
             normal = normal / norm
 
-            distances = np.abs(np.dot(points_3d - p1, normal))
+            distances = np.abs(np.dot(ransac_points - p1, normal))
 
             inlier_mask = distances < distance_threshold
             inlier_count = np.sum(inlier_mask)
@@ -273,21 +293,30 @@ class CubeDetector(Node):
             if inlier_count > max_inlier_count:
                 max_inlier_count = inlier_count
                 best_inlier_mask = inlier_mask
-        inlier_ratio = float(max_inlier_count) / num_points
-        self.get_logger().info(
-            f'plane ransac inlier ratio: {inlier_ratio}, inlier count: {max_inlier_count}'
-        )
+                best_normal = normal
+                best_p1 = p1
+
+                if inlier_count / ransac_num > 0.90:
+                    break
+
+        inlier_ratio = float(max_inlier_count) / ransac_num
 
         if (best_inlier_mask is None or max_inlier_count < 15 or
                 inlier_ratio < inlier_ratio_threshold):
             return None, None
 
-        inlier_points = points_3d[best_inlier_mask]
+        final_distances = np.abs(np.dot(points_3d - best_p1, best_normal))
+        final_inlier_mask = final_distances < distance_threshold
+        inlier_points = points_3d[final_inlier_mask]
+
+        if len(inlier_points) < 15:
+            return None, None
+
         centroid = np.mean(inlier_points, axis=0)
         centered_points = inlier_points - centroid
 
         try:
-            _, _, Vt = np.linalg.svd(centered_points)
+            _, _, Vt = np.linalg.svd(centered_points, full_matrices=False)
             final_normal = Vt[2, :]
         except np.linalg.LinAlgError:
             self.get_logger().warn('Plane ransac fitting failed.')
@@ -341,7 +370,7 @@ class CubeDetector(Node):
 
         centroid, normal = self._fit_plane_ransac(points_3d,
                                                   distance_threshold=0.02,
-                                                  max_iterations=500,
+                                                  max_iterations=100,
                                                   inlier_ratio_threshold=0.8)
 
         if centroid is None or normal is None:
