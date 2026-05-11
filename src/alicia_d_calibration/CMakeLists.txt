@@ -18,6 +18,7 @@ install(PROGRAMS
   scripts/hand_eye_calibration.py
   scripts/calibration_verifier.py
   scripts/aruco_detector.py
+  scripts/reprojection_check.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

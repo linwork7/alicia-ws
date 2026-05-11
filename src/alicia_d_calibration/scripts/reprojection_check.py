@@ -31,9 +31,9 @@ class HandEyeReprojectionCheck(Node):
 
         # === Parameters ===
         self.declare_parameter('yaml_path',
-                               '../config/hand_eye_calibration_result.yaml')
+                               '/home/rpp/robotic-arm/src/alicia_d_calibration/config/hand_eye_calibration_result.yaml')
         self.declare_parameter('aruco_dict', 'DICT_4X4_50')
-        self.declare_parameter('marker_size', 0.05)
+        self.declare_parameter('marker_size', 0.1)
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('gripper_frame', 'gripper_center')
 
@@ -41,7 +41,7 @@ class HandEyeReprojectionCheck(Node):
         self.marker_size = self.get_parameter('marker_size').value
         self.base_frame = self.get_parameter('base_frame').value
         self.gripper_frame = self.get_parameter('gripper_frame').value
-        aruco_dict_name = self.get_parameter('aruco_dict').value
+        self.aruco_dict_name = self.get_parameter('aruco_dict').value
 
         # === Load Calibration ===
         self.T_gripper2cam = self.load_calibration_yaml(yaml_path)
@@ -52,7 +52,7 @@ class HandEyeReprojectionCheck(Node):
         self.bridge = CvBridge()
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-
+        self._init_aruco_detector()
         # Subscribers
         self.sub_info = self.create_subscription(
             CameraInfo, '/camera/camera/color/camera_info', self.info_callback,
@@ -77,7 +77,7 @@ class HandEyeReprojectionCheck(Node):
             'DICT_5X5_100': cv2.aruco.DICT_5X5_100
         }
         self.aruco_dict = cv2.aruco.getPredefinedDictionary(
-            dict_mapping.get(aruco_dict_name, cv2.aruco.DICT_4X4_50))
+            dict_mapping.get(self.aruco_dict_name, cv2.aruco.DICT_4X4_50))
         self.aruco_params = cv2.aruco.DetectorParameters()
 
         half_s = self.marker_size / 2.0
@@ -151,9 +151,7 @@ class HandEyeReprojectionCheck(Node):
 
         cv_img = self.bridge.imgmsg_to_cv2(msg, "bgr8")
         gray = cv2.cvtColor(cv_img, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = cv2.aruco.detectMarkers(gray,
-                                                  self.aruco_dict,
-                                                  parameters=self.aruco_params)
+        corners, ids, rejected = self.aruco_detector.detectMarkers(gray)
 
         detected_corners = None
         if ids is not None and len(ids) > 0:
@@ -178,6 +176,9 @@ class HandEyeReprojectionCheck(Node):
                     self.get_logger().info(
                         "Reference Pose and aruco detection LOCKED. Ready for 'check' command."
                     )
+                self.get_logger().info(f'  T_base2gripper, {T_base2gripper}')
+                
+
 
         # --- Handle 'CHECK' Command: Reprojection ---
         if self.current_state == "CHECKING" and self.T_base2marker is not None:
@@ -187,6 +188,10 @@ class HandEyeReprojectionCheck(Node):
                 T_base2cam = T_base2gripper @ self.T_gripper2cam
                 T_cam2marker_proj = np.linalg.inv(
                     T_base2cam) @ self.T_base2marker
+                self.get_logger().info(f'  T_base2gripper, {T_base2gripper}')
+                
+
+                self.get_logger().info(f'  T_base2marker, {self.T_base2marker}')
 
                 rvec_proj, _ = cv2.Rodrigues(T_cam2marker_proj[:3, :3])
                 tvec_proj = T_cam2marker_proj[:3, 3]
@@ -215,6 +220,36 @@ class HandEyeReprojectionCheck(Node):
         # Publish to ROS
         self.viz_pub.publish(self.bridge.cv2_to_imgmsg(cv_img, "bgr8"))
 
+
+    def _init_aruco_detector(self):
+        """初始化 ArUco 检测器"""
+        # ArUco 字典映射
+        aruco_dict_map = {
+            'DICT_4X4_50': cv2.aruco.DICT_4X4_50,
+            'DICT_4X4_100': cv2.aruco.DICT_4X4_100,
+            'DICT_4X4_250': cv2.aruco.DICT_4X4_250,
+            'DICT_4X4_1000': cv2.aruco.DICT_4X4_1000,
+            'DICT_5X5_50': cv2.aruco.DICT_5X5_50,
+            'DICT_5X5_100': cv2.aruco.DICT_5X5_100,
+            'DICT_5X5_250': cv2.aruco.DICT_5X5_250,
+            'DICT_5X5_1000': cv2.aruco.DICT_5X5_1000,
+            'DICT_6X6_50': cv2.aruco.DICT_6X6_50,
+            'DICT_6X6_100': cv2.aruco.DICT_6X6_100,
+            'DICT_6X6_250': cv2.aruco.DICT_6X6_250,
+            'DICT_6X6_1000': cv2.aruco.DICT_6X6_1000,
+            'DICT_7X7_50': cv2.aruco.DICT_7X7_50,
+            'DICT_7X7_100': cv2.aruco.DICT_7X7_100,
+            'DICT_7X7_250': cv2.aruco.DICT_7X7_250,
+            'DICT_7X7_1000': cv2.aruco.DICT_7X7_1000,
+        }
+        
+        if self.aruco_dict_name not in aruco_dict_map:
+            self.get_logger().warn(f'未知的 ArUco 字典: {self.aruco_dict_name}, 使用默认 DICT_4X4_50')
+            self.aruco_dict_name = 'DICT_4X4_50'
+        
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(aruco_dict_map[self.aruco_dict_name])
+        self.aruco_params = cv2.aruco.DetectorParameters()
+        self.aruco_detector = cv2.aruco.ArucoDetector(self.aruco_dict, self.aruco_params)
 
 def main(args=None):
     rclpy.init(args=args)

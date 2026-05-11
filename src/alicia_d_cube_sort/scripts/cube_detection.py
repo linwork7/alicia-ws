@@ -97,9 +97,8 @@ class CubeDetector(Node):
                         f'Pre-loading YOLO model from {weights_path} (Main Thread)...'
                     )
                     self.yolo = YOLO(weights_path)
-                    # self.yolo.to('cuda')
-                    self.get_logger().info(
-                        'YOLO model loaded and ready in standby.')
+                    self.yolo.to('cuda')
+                    self.get_logger().info('YOLO model loaded and ready in standby.')
                 except Exception as e:
                     self.get_logger().error(f'Failed to pre-load YOLO: {e}')
             else:
