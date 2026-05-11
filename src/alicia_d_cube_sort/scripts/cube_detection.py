@@ -327,6 +327,61 @@ class CubeDetector(Node):
 
         return centroid, final_normal
 
+    def _get_global_plane_from_boxes(self, boxes):
+        if self.depth_image is None or self.camera_matrix is None or not boxes:
+            return None, None
+
+        h_img, w_img = self.depth_image.shape[:2]
+        all_points_3d = []
+
+        fx = self.camera_matrix[0, 0]
+        fy = self.camera_matrix[1, 1]
+        cx_cam = self.camera_matrix[0, 2]
+        cy_cam = self.camera_matrix[1, 2]
+        max_mm = float(self.depth_max_m) * 1000.0
+
+        for box in boxes:
+            x1, y1, x2, y2 = [int(v) for v in box]
+
+            pad_x = max(10, int((x2 - x1) * 0.20))
+            pad_y = max(10, int((y2 - y1) * 0.20))
+
+            x1 = max(0, x1 - pad_x)
+            y1 = max(0, y1 - pad_y)
+            x2 = min(w_img - 1, x2 + pad_x)
+            y2 = min(h_img - 1, y2 + pad_y)
+
+            roi_depth = self.depth_image[y1:y2 + 1, x1:x2 + 1]
+            if roi_depth.size == 0:
+                continue
+
+            valid_mask = (roi_depth > 0) & (roi_depth <= max_mm)
+            if np.sum(valid_mask) < 10:
+                continue
+
+            ys_roi, xs_roi = np.where(valid_mask)
+            z_m = roi_depth[valid_mask].astype(np.float32) / 1000.0
+            xs_abs = xs_roi + x1
+            ys_abs = ys_roi + y1
+
+            x_3d = (xs_abs - cx_cam) * z_m / fx
+            y_3d = (ys_abs - cy_cam) * z_m / fy
+            pts = np.vstack((x_3d, y_3d, z_m)).T
+            all_points_3d.append(pts)
+
+        if not all_points_3d:
+            return None, None
+
+        points_3d = np.vstack(all_points_3d)
+
+        centroid, normal = self._fit_plane_ransac(
+            points_3d,
+            distance_threshold=0.02,
+            max_iterations=200,
+            inlier_ratio_threshold=0.8 
+        )
+        return centroid, normal
+
     def _get_3d_by_plane_fitting(self, cx, cy, box):
 
         if self.depth_image is None or self.camera_matrix is None or box is None:
@@ -1345,6 +1400,17 @@ class CubeDetector(Node):
         if self.analyze_button_brightness and analysis_bgr is not None:
             self._brightness_frame_idx += 1
 
+
+        all_boxes = []
+        for _, dets in detections.items():
+            for det in dets:
+                if det.get('box') is not None:
+                    all_boxes.append(det['box'])
+
+        global_centroid, global_normal = None, None
+        if self.depth_mode and len(all_boxes) > 0:
+            global_centroid, global_normal = self._get_global_plane_from_boxes(all_boxes)
+
         for _, dets in detections.items():
             for det in dets:
                 cx, cy = det['center_px']
@@ -1363,6 +1429,24 @@ class CubeDetector(Node):
                         use_yellow_mask=self.button_brightness_use_yellow_mask,
                     )
                     det.update(bright_info)
+
+                pos_camera, normal_camera = None, None
+                if self.depth_mode:
+                    if global_centroid is not None and global_normal is not None:
+                        fx = self.camera_matrix[0, 0]
+                        fy = self.camera_matrix[1, 1]
+                        cx_cam = self.camera_matrix[0, 2]
+                        cy_cam = self.camera_matrix[1, 2]
+
+                        ray = np.array([(cx - cx_cam) / fx, (cy - cy_cam) / fy, 1.0])
+                        n_dot_ray = np.dot(global_normal, ray)
+
+                        if abs(n_dot_ray) > 1e-6:
+                            t = np.dot(global_normal, global_centroid) / n_dot_ray
+                            if 0 < t <= self.depth_max_m:
+                                pos_camera = t * ray
+                                normal_camera = global_normal
+
                     if self.button_brightness_smooth and bright_info.get(
                             'brightness_valid', False):
                         cls_key = str(det.get('cls', ''))
@@ -1392,8 +1476,8 @@ class CubeDetector(Node):
                             'last_seen': self._brightness_frame_idx,
                         }
 
-                pos_camera, normal_camera = self._get_3d_by_plane_fitting(
-                    cx, cy, det.get('box'))
+                # pos_camera, normal_camera = self._get_3d_by_plane_fitting(
+                #     cx, cy, det.get('box'))
                 if pos_camera is not None and normal_camera is not None:
 
                     pos_base, normal_base = self._transform_to_base_with_normal(
