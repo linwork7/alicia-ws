@@ -103,4 +103,10 @@ class ElevatorPressTaskNode : public rclcpp::Node {
 
   std::shared_ptr<moveit::planning_interface::PlanningSceneInterface> psi_ptr_;
   planning_scene_monitor::PlanningSceneMonitorPtr psm_ptr_;
+
+  double press_dist_ = 0.0;
+
+  std::mutex status_mutex_;
+  std::string current_status_ = "ready";
+  rclcpp::Time status_hold_until_;
 };
