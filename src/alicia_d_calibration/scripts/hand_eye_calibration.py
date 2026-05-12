@@ -16,7 +16,9 @@ import yaml
 from datetime import datetime
 from scipy.spatial.transform import Rotation as R
 from ament_index_python.packages import get_package_share_directory
-
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
@@ -906,7 +908,7 @@ class HandEyeCalibration(Node):
         self.get_logger().info(f'旋转 (欧拉角, 度): roll={euler[0]:.2f}, pitch={euler[1]:.2f}, yaw={euler[2]:.2f}')
         self.get_logger().info('=' * 60)
         
-        return output_path
+        return output_path, config_dir
     
     def run_calibration(self):
         """运行标定流程"""
@@ -1019,8 +1021,8 @@ class HandEyeCalibration(Node):
                 return False
         
         # 保存结果
-        self.save_result(R_result, t_result)
-        
+        yaml_path, config_dir = self.save_result(R_result, t_result)
+        self.evaluate_and_visualize_quality(R_result, t_result, config_dir)
         self.get_logger().info('手眼标定完成!')
         return True
     
@@ -1028,6 +1030,98 @@ class HandEyeCalibration(Node):
         """关闭节点"""
         cv2.destroyAllWindows()
 
+    def evaluate_and_visualize_quality(self, R_cam2gripper, t_cam2gripper, output_dir):
+        """
+        计算标定误差并生成可视化质检报告
+        """
+        self.get_logger().info('正在生成标定质量可视化报告...')
+        
+        # 1. 构建 T_cam2gripper 齐次矩阵 (相机在末端坐标系下的位姿)
+        T_C_G = np.eye(4)
+        T_C_G[:3, :3] = R_cam2gripper
+        T_C_G[:3, 3] = t_cam2gripper
+        
+        target_positions_in_base = []
+        
+        for i in range(len(self.R_gripper2base_samples)):
+            T_G_B = np.eye(4)
+            T_G_B[:3, :3] = self.R_gripper2base_samples[i]
+            T_G_B[:3, 3] = self.t_gripper2base_samples[i]
+            
+            T_T_C = np.eye(4)
+            T_T_C[:3, :3] = self.R_target2cam_samples[i]
+            T_T_C[:3, 3] = self.t_target2cam_samples[i].flatten()
+            
+            T_T_B = T_G_B @ T_C_G @ T_T_C
+            
+            target_positions_in_base.append(T_T_B[:3, 3])
+            
+        target_positions_in_base = np.array(target_positions_in_base)
+        
+        # 3. 计算误差统计信息
+        # 计算这 N 个位置的重心 (理论上真实的 Marker 位置)
+        mean_pos = np.mean(target_positions_in_base, axis=0)
+        
+        # 计算每次采样点到重心的距离 (平移误差，转换为毫米)
+        errors_mm = np.linalg.norm(target_positions_in_base - mean_pos, axis=1) * 1000
+        mean_error = np.mean(errors_mm)
+        max_error = np.max(errors_mm)
+        std_error = np.std(errors_mm)
+        
+        self.get_logger().info('=' * 60)
+        self.get_logger().info('手眼标定质检报告 (平移一致性误差)')
+        self.get_logger().info(f'平均误差: {mean_error:.2f} mm')
+        self.get_logger().info(f'最大误差: {max_error:.2f} mm (对应采样点 {np.argmax(errors_mm)+1})')
+        self.get_logger().info(f'标准差:   {std_error:.2f} mm')
+        self.get_logger().info('=' * 60)
+
+        # 4. 生成可视化图表
+        fig = plt.figure(figsize=(16, 6))
+        
+        # 子图 1：误差柱状图
+        ax1 = fig.add_subplot(121)
+        bars = ax1.bar(range(1, len(errors_mm) + 1), errors_mm, color='skyblue')
+        ax1.axhline(y=mean_error, color='r', linestyle='-', label=f'Mean Error: {mean_error:.2f}mm')
+        ax1.set_xlabel('Sample Point Index')
+        ax1.set_ylabel('Translation Error (mm)')
+        ax1.set_title('Reprojection Translation Error per Sample')
+        ax1.legend()
+        ax1.grid(axis='y', linestyle='--', alpha=0.7)
+        
+        max_idx = np.argmax(errors_mm)
+        bars[max_idx].set_color('salmon')
+        
+        ax2 = fig.add_subplot(122, projection='3d')
+        xs = target_positions_in_base[:, 0] * 1000  # 转为 mm 显示
+        ys = target_positions_in_base[:, 1] * 1000
+        zs = target_positions_in_base[:, 2] * 1000
+        
+        ax2.scatter(xs, ys, zs, c='b', marker='o', s=50, label='Calculated Marker Poses')
+        ax2.scatter([mean_pos[0]*1000], [mean_pos[1]*1000], [mean_pos[2]*1000], c='r', marker='*', s=200, label='Mean Center')
+        
+        # 强制XYZ比例相同，以防止视觉变形
+        max_range = np.array([xs.max()-xs.min(), ys.max()-ys.min(), zs.max()-zs.min()]).max() / 2.0
+        mid_x = (xs.max()+xs.min()) * 0.5
+        mid_y = (ys.max()+ys.min()) * 0.5
+        mid_z = (zs.max()+zs.min()) * 0.5
+        ax2.set_xlim(mid_x - max_range, mid_x + max_range)
+        ax2.set_ylim(mid_y - max_range, mid_y + max_range)
+        ax2.set_zlim(mid_z - max_range, mid_z + max_range)
+        
+        ax2.set_xlabel('Base X (mm)')
+        ax2.set_ylabel('Base Y (mm)')
+        ax2.set_zlabel('Base Z (mm)')
+        ax2.set_title(f'Marker Position Consistency in Base Frame\n(Tighter cluster = Better calibration)')
+        ax2.legend()
+        
+        # 5. 保存图表
+        report_path = os.path.join(output_dir, 'calibration_quality_report.png')
+        plt.tight_layout()
+        plt.savefig(report_path, dpi=300, bbox_inches='tight')
+        plt.close(fig)
+        
+        self.get_logger().info(f'可视化质检图表已保存至: {report_path}')
+        return report_path
 
 def main(args=None):
     """主函数"""
