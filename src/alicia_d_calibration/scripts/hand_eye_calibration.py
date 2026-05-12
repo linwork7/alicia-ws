@@ -188,52 +188,40 @@ class HandEyeCalibration(Node):
         self.aruco_detector = cv2.aruco.ArucoDetector(self.aruco_dict, self.aruco_params)
     
     def _generate_calibration_poses(self):
-        """
-        生成标定用的机械臂位姿
-        
-        考虑到ArUco标记在base_link正前方30-35cm处，需要确保标记在相机视野内
-        位姿需要有足够的旋转差异性来提高标定精度
-        """
-        poses = []
-        
-        # 基础位姿 - 面向前方，确保相机能看到标记
-        # 这些是关节角度 [Joint1, Joint2, Joint3, Joint4, Joint5, Joint6] (弧度)
-        
-        # 位姿1: 正面直视
-        poses.append([0.0, -0.3, 0.6, 0.0, -0.9, 0.0])
-        
-        # 位姿2-4: 左右偏转 (绕Joint1旋转)
-        poses.append([-0.15, -0.3, 0.6, 0.0, -0.9, 0.0])
-        poses.append([0.15, -0.3, 0.6, 0.0, -0.9, 0.0])
-        poses.append([-0.25, -0.25, 0.55, 0.0, -0.85, 0.0])
-        
-        # 位姿5-7: 上下调整 (改变俯仰角)
-        poses.append([0.0, -0.4, 0.7, 0.0, -0.85, 0.0])
-        poses.append([0.0, -0.2, 0.5, 0.0, -0.95, 0.0])
-        poses.append([0.1, -0.35, 0.65, 0.0, -0.88, 0.0])
-        
-        # 位姿8-10: 末端旋转 (绕Joint6旋转)
-        poses.append([0.0, -0.3, 0.6, 0.0, -0.9, 0.3])
-        poses.append([0.0, -0.3, 0.6, 0.0, -0.9, -0.3])
-        poses.append([0.0, -0.3, 0.6, 0.0, -0.9, 0.5])
-        
-        # 位姿11-13: 末端倾斜 (绕Joint5旋转)
-        poses.append([0.0, -0.3, 0.6, 0.0, -0.7, 0.0])
-        poses.append([0.0, -0.3, 0.6, 0.0, -1.1, 0.0])
-        poses.append([-0.1, -0.3, 0.6, 0.0, -0.8, 0.2])
-        
-        # 位姿14-16: 组合旋转
-        poses.append([0.2, -0.35, 0.65, 0.1, -0.85, 0.25])
-        poses.append([-0.2, -0.25, 0.55, -0.1, -0.95, -0.25])
-        poses.append([0.15, -0.3, 0.6, 0.15, -0.9, 0.4])
-        
-        # 位姿17-20: 更多组合以增加多样性
-        poses.append([-0.12, -0.32, 0.62, -0.08, -0.88, -0.2])
-        poses.append([0.08, -0.28, 0.58, 0.05, -0.92, 0.15])
-        poses.append([0.18, -0.38, 0.68, 0.12, -0.82, 0.35])
-        poses.append([-0.18, -0.22, 0.52, -0.12, -0.98, -0.35])
-        
-        return poses
+
+        all_calibration_poses = []
+
+        base_poses = [
+            [2.50, -0.80, 1.50, 0.00, -1.20, 0.00],
+        ]
+
+        for i, base in enumerate(base_poses):
+            j1, j2, j3, j4, j5, j6 = base
+            
+            # (1) 记录基准位姿本身
+            all_calibration_poses.append([j1, j2, j3, j4, j5, j6])
+            
+            # (2) 视点平移扰动 (左右平移视角：主要改变 J1 偏航, 上下平移：改变 J2/J3)
+            all_calibration_poses.append([j1 + 0.15, j2, j3, j4, j5, j6])
+            all_calibration_poses.append([j1 - 0.15, j2, j3, j4, j5, j6])
+            all_calibration_poses.append([j1, j2 + 0.1, j3 - 0.1, j4, j5, j6])
+            all_calibration_poses.append([j1, j2 - 0.1, j3 + 0.1, j4, j5, j6])
+            
+            # (3) 相机俯仰角扰动 (改变 J5，让相机"抬头/低头"看)
+            all_calibration_poses.append([j1, j2, j3, j4, j5 + 0.25, j6])
+            all_calibration_poses.append([j1, j2, j3, j4, j5 - 0.25, j6])
+            
+            # (4) 相机光轴旋转扰动 (改变 J6 滚转角)
+            # 手眼标定最依赖末端绕相机Z轴的旋转，J6 的幅度要尽可能大
+            all_calibration_poses.append([j1, j2, j3, j4, j5, j6 + 0.5])
+            all_calibration_poses.append([j1, j2, j3, j4, j5, j6 - 0.5])
+            all_calibration_poses.append([j1, j2, j3, j4, j5, j6 + 1.0])
+            all_calibration_poses.append([j1, j2, j3, j4, j5, j6 - 1.0])
+            
+            # (5) 混合扰动 (平移 + 旋转同时发生)
+            all_calibration_poses.append([j1 + 0.1, j2, j3, j4, j5 + 0.15, j6 + 0.6])
+            all_calibration_poses.append([j1 - 0.1, j2, j3, j4, j5 - 0.15, j6 - 0.6])        
+        return all_calibration_poses
     
     def _image_callback(self, msg):
         """图像回调函数"""

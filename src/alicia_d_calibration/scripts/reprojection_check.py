@@ -30,8 +30,10 @@ class HandEyeReprojectionCheck(Node):
         super().__init__('hand_eye_reprojection_check')
 
         # === Parameters ===
-        self.declare_parameter('yaml_path',
-                               '/home/rpp/robotic-arm/src/alicia_d_calibration/config/hand_eye_calibration_result.yaml')
+        self.declare_parameter(
+            'yaml_path',
+            '/home/rpp/robotic-arm/src/alicia_d_calibration/config/hand_eye_calibration_result.yaml'
+        )
         self.declare_parameter('aruco_dict', 'DICT_4X4_50')
         self.declare_parameter('marker_size', 0.1)
         self.declare_parameter('base_frame', 'base_link')
@@ -128,10 +130,18 @@ class HandEyeReprojectionCheck(Node):
             self.camera_matrix = np.array(msg.k).reshape((3, 3))
             self.dist_coeffs = np.array(msg.d)
 
-    def get_tf_matrix(self, target, source):
+    def get_tf_matrix(self, target, source, msg_stamp=None):
         try:
-            t = self.tf_buffer.lookup_transform(target, source,
-                                                rclpy.time.Time())
+            if msg_stamp is None:
+                lookup_time = rclpy.time.Time()
+            else:
+                lookup_time = rclpy.time.Time.from_msg(msg_stamp)
+
+            t = self.tf_buffer.lookup_transform(
+                target,
+                source,
+                lookup_time,
+                timeout=rclpy.duration.Duration(seconds=1.0))
             T = np.eye(4)
             T[:3, :3] = R.from_quat([
                 t.transform.rotation.x, t.transform.rotation.y,
@@ -142,7 +152,9 @@ class HandEyeReprojectionCheck(Node):
                 t.transform.translation.z
             ]
             return T
-        except TransformException:
+        except TransformException as e:
+            self.get_logger().warn(f"TF Lookup failed: {e}",
+                                   throttle_duration_sec=2.0)
             return None
 
     def image_callback(self, msg):
@@ -165,7 +177,8 @@ class HandEyeReprojectionCheck(Node):
                                                    self.camera_matrix,
                                                    self.dist_coeffs)
                 T_base2gripper = self.get_tf_matrix(self.base_frame,
-                                                    self.gripper_frame)
+                                                    self.gripper_frame,
+                                                    msg.header.stamp)
                 if success and T_base2gripper is not None:
                     T_cam2marker = np.eye(4)
                     T_cam2marker[:3, :3], _ = cv2.Rodrigues(rvec)
@@ -177,19 +190,16 @@ class HandEyeReprojectionCheck(Node):
                         "Reference Pose and aruco detection LOCKED. Ready for 'check' command."
                     )
                 self.get_logger().info(f'  T_base2gripper, {T_base2gripper}')
-                
-
 
         # --- Handle 'CHECK' Command: Reprojection ---
         if self.current_state == "CHECKING" and self.T_base2marker is not None:
             T_base2gripper = self.get_tf_matrix(self.base_frame,
-                                                self.gripper_frame)
+                                                self.gripper_frame, msg.header.stamp)
             if T_base2gripper is not None:
                 T_base2cam = T_base2gripper @ self.T_gripper2cam
                 T_cam2marker_proj = np.linalg.inv(
                     T_base2cam) @ self.T_base2marker
                 self.get_logger().info(f'  T_base2gripper, {T_base2gripper}')
-                
 
                 self.get_logger().info(f'  T_base2marker, {self.T_base2marker}')
 
@@ -220,7 +230,6 @@ class HandEyeReprojectionCheck(Node):
         # Publish to ROS
         self.viz_pub.publish(self.bridge.cv2_to_imgmsg(cv_img, "bgr8"))
 
-
     def _init_aruco_detector(self):
         """初始化 ArUco 检测器"""
         # ArUco 字典映射
@@ -242,14 +251,18 @@ class HandEyeReprojectionCheck(Node):
             'DICT_7X7_250': cv2.aruco.DICT_7X7_250,
             'DICT_7X7_1000': cv2.aruco.DICT_7X7_1000,
         }
-        
+
         if self.aruco_dict_name not in aruco_dict_map:
-            self.get_logger().warn(f'未知的 ArUco 字典: {self.aruco_dict_name}, 使用默认 DICT_4X4_50')
+            self.get_logger().warn(
+                f'未知的 ArUco 字典: {self.aruco_dict_name}, 使用默认 DICT_4X4_50')
             self.aruco_dict_name = 'DICT_4X4_50'
-        
-        self.aruco_dict = cv2.aruco.getPredefinedDictionary(aruco_dict_map[self.aruco_dict_name])
+
+        self.aruco_dict = cv2.aruco.getPredefinedDictionary(
+            aruco_dict_map[self.aruco_dict_name])
         self.aruco_params = cv2.aruco.DetectorParameters()
-        self.aruco_detector = cv2.aruco.ArucoDetector(self.aruco_dict, self.aruco_params)
+        self.aruco_detector = cv2.aruco.ArucoDetector(self.aruco_dict,
+                                                      self.aruco_params)
+
 
 def main(args=None):
     rclpy.init(args=args)
