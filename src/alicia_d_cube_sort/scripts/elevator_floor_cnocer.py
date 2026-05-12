@@ -113,7 +113,8 @@ class ElevatorFloorYoloPriorityOpen(Node):
             )
 
     def _declare_params(self) -> None:
-        self.declare_parameter("image_topic", "/image_raw")
+        # self.declare_parameter("image_topic", "/image_raw")
+        self.declare_parameter("image_topic", "/camera/camera/color/image_raw")
         self.declare_parameter("output_image_topic", "/elevator/annotated_image")
         self.declare_parameter("target_floor_topic", "/elevator/target_floor")
         self.declare_parameter("floor_cmd_topic", "/elevator/floor_cmd")

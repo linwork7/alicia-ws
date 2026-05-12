@@ -639,7 +639,7 @@ void ElevatorPressTaskNode::DoTask() {
               moveit::core::MoveItErrorCode::SUCCESS) {
             auto rec_result = move_group_ptr_->execute(recovery_plan);
             if (rec_result == moveit::core::MoveItErrorCode::SUCCESS) {
-              GripperNamedTask("close");
+              GripperNamedTask("open");
               RCLCPP_INFO(this->get_logger(),
                           "Recovery to home_pose succeeded.");
             } else {
@@ -892,6 +892,25 @@ void ElevatorPressTaskNode::CommandCallback(
   Eigen::Quaterniond target_quat(
       target_pose.orientation.w, target_pose.orientation.x,
       target_pose.orientation.y, target_pose.orientation.z);
+  if (msg->data.find("inside") != std::string::npos) {
+   
+    std::vector<double> indoor_comp_xyz;
+    try {
+      indoor_comp_xyz = this->get_parameter("indoor_comp_xyz").as_double_array();
+    } catch (const rclcpp::exceptions::ParameterNotDeclaredException& e) {
+      indoor_comp_xyz = {0.0, 0.0, -0.03};
+      RCLCPP_WARN(this->get_logger(),
+                  "Parameter 'indoor_comp_xyz' not found, using default: "
+                  "[0, 0, -0.03]");
+    }
+      target_xyz.x() += indoor_comp_xyz[0];
+      target_xyz.y() += indoor_comp_xyz[1];
+      target_xyz.z() += indoor_comp_xyz[2];
+    // target_xyz.z() -= 0.01;
+    RCLCPP_INFO_STREAM(this->get_logger(),
+            "target_xyz: " << target_xyz << " comp z :" << indoor_comp_xyz[2]);
+  }
+
 
   // if (std::abs(target_quat.w() - 1.0) < 1e-5 &&
   //     target_quat.vec().norm() < 1e-5) {
@@ -1010,7 +1029,7 @@ void ElevatorPressTaskNode::ExecuteNamedPoseTask(
         auto exec_result = move_group_ptr_->execute(my_plan);
         if (exec_result == moveit::core::MoveItErrorCode::SUCCESS) {
           if (target_pose_name == "home_pose") {
-            GripperNamedTask("close");
+            GripperNamedTask("open");
           }
           PublishStatus("success");
         } else {

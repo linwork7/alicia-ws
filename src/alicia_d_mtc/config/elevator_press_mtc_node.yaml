@@ -21,10 +21,11 @@ elevator_press_mtc_node:
     cartesian_max_velocity: 0.4
     cartesian_step_size: 0.01
     approach_offset_dist: 0.01
-    press_distance: 0.05
-    retreat_distance: -0.05
+    press_distance: 0.03
+    retreat_distance: -0.03
 
     button_compensation_xyz: [0.0, 0.0, 0.05]
+    indoor_comp_xyz : [0.0, 0.0, -0.02]
     max_velocity_scaling_factor: 0.6
 
     # static environment
