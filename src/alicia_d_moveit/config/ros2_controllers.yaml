@@ -48,24 +48,24 @@ Alicia_controller:
       goal_time: 2.0  # Start trajectory immediately (0 = now)
       # goal: 0.01
       # goal: 0.06
-      Joint1:
-        trajectory: 0.5
-        goal: 0.2
-      Joint2:
-        trajectory: 0.5
-        goal: 0.2
-      Joint3:
-        trajectory: 0.5
-        goal: 0.2
-      Joint4:
-        trajectory: 0.5
-        goal: 0.2
-      Joint5:
-        trajectory: 0.5
-        goal: 0.2
-      Joint6:
-        trajectory: 0.5
-        goal: 0.2
+      # Joint1:
+      #   trajectory: 0.5
+      #   goal: 0.2
+      # Joint2:
+      #   trajectory: 0.5
+      #   goal: 0.2
+      # Joint3:
+      #   trajectory: 0.5
+      #   goal: 0.2
+      # Joint4:
+      #   trajectory: 0.5
+      #   goal: 0.2
+      # Joint5:
+      #   trajectory: 0.5
+      #   goal: 0.2
+      # Joint6:
+      #   trajectory: 0.5
+      #   goal: 0.2
 Gripper_controller:
   ros__parameters:
     joints:

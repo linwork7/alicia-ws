@@ -41,6 +41,14 @@
         <joint name="Joint6" value="1.6566992509164926"/>
     </group_state>
     <group_state name="indoor_panel" group="Alicia">
+        <joint name="Joint1" value="-0.3589515"/>
+        <joint name="Joint2" value="0.072097097030"/>
+        <joint name="Joint3" value="-0.328271888607"/>
+        <joint name="Joint4" value="0.3558835"/>
+        <joint name="Joint5" value="0.88510691"/>
+        <joint name="Joint6" value="-0.130388366"/>
+    </group_state>
+    <group_state name="indoor_panel_0512" group="Alicia">
         <joint name="Joint1" value="-0.74091272054876"/>
         <joint name="Joint2" value="0.4233786974564"/>
         <joint name="Joint3" value="-0.437184524547"/>
