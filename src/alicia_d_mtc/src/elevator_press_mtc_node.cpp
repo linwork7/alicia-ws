@@ -97,11 +97,24 @@ ElevatorPressTaskNode::ElevatorPressTaskNode(const rclcpp::NodeOptions& options)
       std::bind(&ElevatorPressTaskNode::CommandCallback, this,
                 std::placeholders::_1));
 
+  status_hold_until_ = this->now();
+
   status_timer_ = this->create_wall_timer(std::chrono::seconds(1), [this]() {
-    if (!is_busy_.load()) {
-      PublishStatus("ready");
+    std::lock_guard<std::mutex> lock(status_mutex_);
+
+    if (this->now() < status_hold_until_) {
+    } else {
+      if (!is_busy_.load() && current_status_ != "ready") {
+        current_status_ = "ready";
+      }
     }
+
+    std_msgs::msg::String msg;
+    msg.data = current_status_;
+    status_pub_->publish(msg);
   });
+
+  press_dist_ = this->get_parameter("press_distance").as_double();
 }
 
 void ElevatorPressTaskNode::ButtonPoseCallback(
@@ -404,7 +417,6 @@ void ElevatorPressTaskNode::SetupTask(const std::string& custom_return_pose) {
       this->get_parameter("world_frame").as_string();
 
   double offset_dist = this->get_parameter("approach_offset_dist").as_double();
-  double press_dist = this->get_parameter("press_distance").as_double();
   double retreat_dist = this->get_parameter("retreat_distance").as_double();
 
   auto current_state_stage =
@@ -506,7 +518,7 @@ void ElevatorPressTaskNode::SetupTask(const std::string& custom_return_pose) {
   press_vec.header.frame_id = ee_link;
   press_vec.vector.x = 0.0;
   press_vec.vector.y = 0.0;
-  press_vec.vector.z = press_dist;
+  press_vec.vector.z = press_dist_;
   press->setDirection(press_vec);
   task_ptr_->add(std::move(press));
 
@@ -677,8 +689,17 @@ void ElevatorPressTaskNode::DoTask() {
 }
 
 void ElevatorPressTaskNode::PublishStatus(const std::string& status) {
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  current_status_ = status;
+
+  if (status == "fail" || status == "success") {
+    status_hold_until_ = this->now() + rclcpp::Duration::from_seconds(1.0);
+  } else {
+    status_hold_until_ = this->now();
+  }
+
   std_msgs::msg::String msg;
-  msg.data = status;
+  msg.data = current_status_;
   status_pub_->publish(msg);
 }
 
@@ -893,24 +914,28 @@ void ElevatorPressTaskNode::CommandCallback(
       target_pose.orientation.w, target_pose.orientation.x,
       target_pose.orientation.y, target_pose.orientation.z);
   if (msg->data.find("inside") != std::string::npos) {
-   
     std::vector<double> indoor_comp_xyz;
     try {
-      indoor_comp_xyz = this->get_parameter("indoor_comp_xyz").as_double_array();
+      indoor_comp_xyz =
+          this->get_parameter("indoor_comp_xyz").as_double_array();
     } catch (const rclcpp::exceptions::ParameterNotDeclaredException& e) {
       indoor_comp_xyz = {0.0, 0.0, -0.03};
       RCLCPP_WARN(this->get_logger(),
                   "Parameter 'indoor_comp_xyz' not found, using default: "
                   "[0, 0, -0.03]");
     }
-      target_xyz.x() += indoor_comp_xyz[0];
-      target_xyz.y() += indoor_comp_xyz[1];
-      target_xyz.z() += indoor_comp_xyz[2];
+    target_xyz.x() += indoor_comp_xyz[0];
+    target_xyz.y() += indoor_comp_xyz[1];
+    target_xyz.z() += indoor_comp_xyz[2];
     // target_xyz.z() -= 0.01;
-    RCLCPP_INFO_STREAM(this->get_logger(),
-            "target_xyz: " << target_xyz << " comp z :" << indoor_comp_xyz[2]);
-  }
+    RCLCPP_INFO_STREAM(
+        this->get_logger(),
+        "target_xyz: " << target_xyz << " comp z :" << indoor_comp_xyz[2]);
 
+    if (msg->data.find("1") != std::string::npos) {
+      press_dist_ += 0.01;
+    }
+  }
 
   // if (std::abs(target_quat.w() - 1.0) < 1e-5 &&
   //     target_quat.vec().norm() < 1e-5) {
