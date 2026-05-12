@@ -44,14 +44,14 @@ class HandEyeCalibration(Node):
         
         # 声明参数
         self.declare_parameter('aruco_dict', 'DICT_4X4_50')
-        self.declare_parameter('marker_size', 0.05)  # 标记边长 (米)
+        self.declare_parameter('marker_size', 0.1)  # 标记边长 (米)
         self.declare_parameter('marker_id', 0)  # 目标标记ID
-        self.declare_parameter('camera_topic', '/camera/color/image_raw')
-        self.declare_parameter('camera_info_topic', '/camera/color/camera_info')
+        self.declare_parameter('camera_topic', '/camera/camera/color/image_raw')
+        self.declare_parameter('camera_info_topic', '/camera/camera/color/camera_info')
         self.declare_parameter('base_link', 'base_link')
         self.declare_parameter('end_effector_link', 'gripper_center')
         self.declare_parameter('min_samples', 17)  # 最小采样数
-        self.declare_parameter('calibration_method', 'tsai')  # 标定算法: tsai, park, horaud, daniilidis
+        self.declare_parameter('calibration_method', 'park')  # 标定算法: tsai, park, horaud, daniilidis
         self.declare_parameter('output_file', 'hand_eye_calibration_result.yaml')
         self.declare_parameter('marker_distance', 0.32)  # ArUco标记距离base_link的距离 (米)
         
@@ -194,7 +194,10 @@ class HandEyeCalibration(Node):
         all_calibration_poses = []
 
         base_poses = [
-            [2.50, -0.80, 1.50, 0.00, -1.20, 0.00],
+            [-0.37122, -0.164135, -0.33747577, 0.3160000, 1.270136092, -0.033747],
+            [-1.14281, -0.6810874, 0.62126221, 1.41739824, 1.3529710, -2.8378644],
+            [-0.1365242, -0.5399612373, 0.414174812, 0.09510680, 0.897378, 0.007669],
+            [0.6258641, -0.349747619, 0.4111068511, -1.15968947564, 0.9510680, 0.10584467],
         ]
 
         for i, base in enumerate(base_poses):
@@ -931,7 +934,7 @@ class HandEyeCalibration(Node):
         
         # 遍历标定位姿
         pose_idx = 0
-        while len(self.R_gripper2base_samples) < self.min_samples and pose_idx < len(self.calibration_poses):
+        while pose_idx < len(self.calibration_poses):
             self.get_logger().info(f'\n--- 位姿 {pose_idx + 1}/{len(self.calibration_poses)} ---')
             
             pose = self.calibration_poses[pose_idx]
