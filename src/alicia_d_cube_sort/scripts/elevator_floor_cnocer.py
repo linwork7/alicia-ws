@@ -14,12 +14,16 @@ at boot; use ``/elevator/floor_cmd`` or ``target_floor_topic`` to set floors lat
 
 **Highest priority:** when a side’s best detected floor equals the configured
 current floor *and* the visible arrow class matches the trip-required direction
-(up/down), the *same* chosen side must hold for ``priority_open_streak_frames``
-consecutive processed frames (default 3) before ``open_side`` is set and pending
-state is cleared. All later rules only run when ``open_side`` is still None.
+(up/down), that side’s hit count is incremented on each processed frame where it
+wins ``_pick_priority_open_side`` (hits need **not** be consecutive). When either
+side’s count reaches ``priority_open_accum_frames`` (default 2), ``open_side``
+is set and pending state is cleared. If a side has a positive count but no new
+priority hit for ``priority_open_accum_timeout_sec`` (default 5 s), that side’s
+count is cleared (so a lone first hit does not stay valid forever). All later
+rules only run when ``open_side`` is still None.
 
 Trip-required direction uses `_required_direction()` (unchanged): up / down /
-static / unknown. The instant-open path applies only when required direction
+static / unknown. The priority path applies only when required direction
 is `up` or `down` (not `static` or `unknown`).
 """
 
@@ -88,9 +92,9 @@ class ElevatorFloorYoloPriorityOpen(Node):
         self._candidate_window_sec: float = 1.2
         self._last_pub_time = 0.0
         self._side_split_x: Optional[float] = None
-        self._priority_streak_side: Optional[str] = None
-        self._priority_streak_count: int = 0
-        
+        self._priority_side_accum: Dict[str, int] = {"left": 0, "right": 0}
+        self._priority_side_last_hit_ts: Dict[str, float] = {"left": 0.0, "right": 0.0}
+
         # Publishers
         self.pub_info = self.create_publisher(String, self.info_topic, 10)
         if self.show_image:
@@ -125,10 +129,10 @@ class ElevatorFloorYoloPriorityOpen(Node):
         self.declare_parameter("target_floor_init", -1)
         self.declare_parameter("min_floor", 1)
         self.declare_parameter("max_floor", 10)
-        self.declare_parameter("reach_confirm_frames", 10)
+        self.declare_parameter("reach_confirm_frames", 20)
         self.declare_parameter("direction_window_len", 10)
         self.declare_parameter("stationary_sec", 3.0)
-        self.declare_parameter("publish_min_interval_sec", 0.20)
+        self.declare_parameter("publish_min_interval_sec", 0.1)
         self.declare_parameter("show_image", True)
         self.declare_parameter("yolo_conf", 0.55)
         self.declare_parameter("yolo_imgsz", 640)
@@ -137,7 +141,8 @@ class ElevatorFloorYoloPriorityOpen(Node):
         self.declare_parameter("yolo_weights", "/home/rpp/alicia_ws/xuanti-2.pt")
         self.declare_parameter("floor_yolo_weights", "")
         self.declare_parameter("enable_floor_arrow_priority", True)
-        self.declare_parameter("priority_open_streak_frames", 5)
+        self.declare_parameter("priority_open_accum_frames", 2)
+        self.declare_parameter("priority_open_accum_timeout_sec", 5.0)
 
     def _load_params(self) -> None:
         self.image_topic = str(self.get_parameter("image_topic").value)
@@ -163,8 +168,11 @@ class ElevatorFloorYoloPriorityOpen(Node):
         alias_w = str(self.get_parameter("floor_yolo_weights").value or "").strip()
         self.yolo_weights = yolo_w or alias_w
         self.enable_floor_arrow_priority = bool(self.get_parameter("enable_floor_arrow_priority").value)
-        self.priority_open_streak_frames = max(
-            1, int(self.get_parameter("priority_open_streak_frames").value)
+        self.priority_open_accum_frames = max(
+            1, int(self.get_parameter("priority_open_accum_frames").value)
+        )
+        self.priority_open_accum_timeout_sec = max(
+            0.0, float(self.get_parameter("priority_open_accum_timeout_sec").value)
         )
         for side in ("left", "right"):
             self._side_state[side]["window"] = deque(maxlen=self.direction_window_len)
@@ -176,14 +184,18 @@ class ElevatorFloorYoloPriorityOpen(Node):
             return int(v)
         return None
 
+    def _reset_priority_accumulators(self) -> None:
+        """Clear priority-path per-side hit counts and hit timestamps."""
+        self._priority_side_accum = {"left": 0, "right": 0}
+        self._priority_side_last_hit_ts = {"left": 0.0, "right": 0.0}
+
     def _reset_runtime_state(self) -> None:
         """Clear open-side / pending / per-side buffers after floor inputs change."""
         self._open_side = None
         self._pending_side = None
         self._pending_since = 0.0
         self._pending_floor = None
-        self._priority_streak_side = None
-        self._priority_streak_count = 0
+        self._reset_priority_accumulators()
         for side in ("left", "right"):
             self._side_state[side]["last_floor"] = None
             self._side_state[side]["stable_count"] = 0
@@ -496,32 +508,32 @@ class ElevatorFloorYoloPriorityOpen(Node):
 
         req_dir = self._required_direction()
 
-        # --- Highest priority: same side must win for N consecutive processed frames ---
+        # --- Highest priority: per-side cumulative hits (non-consecutive) ---
         if (
             self.enable_floor_arrow_priority
             and self._open_side is None
             and self._current_floor_fixed is not None
         ):
             pick = self._pick_priority_open_side(side, req_dir)
-            if pick is None:
-                self._priority_streak_side = None
-                self._priority_streak_count = 0
-            else:
-                if pick == self._priority_streak_side:
-                    self._priority_streak_count += 1
-                else:
-                    self._priority_streak_side = pick
-                    self._priority_streak_count = 1
-                if self._priority_streak_count >= self.priority_open_streak_frames:
+            tmo = float(self.priority_open_accum_timeout_sec)
+            if tmo > 0.0:
+                for s in ("left", "right"):
+                    if self._priority_side_accum[s] <= 0:
+                        continue
+                    if now - self._priority_side_last_hit_ts[s] > tmo:
+                        self._priority_side_accum[s] = 0
+                        self._priority_side_last_hit_ts[s] = 0.0
+            if pick is not None:
+                self._priority_side_accum[pick] += 1
+                self._priority_side_last_hit_ts[pick] = now
+                if self._priority_side_accum[pick] >= self.priority_open_accum_frames:
                     self._open_side = pick
                     self._pending_side = None
                     self._pending_since = 0.0
                     self._pending_floor = None
-                    self._priority_streak_side = None
-                    self._priority_streak_count = 0
+                    self._reset_priority_accumulators()
         elif not self.enable_floor_arrow_priority:
-            self._priority_streak_side = None
-            self._priority_streak_count = 0
+            self._reset_priority_accumulators()
 
         if self._open_side is None and self._current_floor_fixed is not None:
             candidates = []
@@ -610,13 +622,11 @@ class ElevatorFloorYoloPriorityOpen(Node):
             self._pending_side = None
             self._pending_since = 0.0
             self._pending_floor = None
-            self._priority_streak_side = None
-            self._priority_streak_count = 0
+            self._reset_priority_accumulators()
 
-        # Avoid carrying streak across while another path holds open_side.
+        # Avoid carrying priority accum while another path holds open_side.
         if self._open_side is not None:
-            self._priority_streak_side = None
-            self._priority_streak_count = 0
+            self._reset_priority_accumulators()
 
         reached = self._open_side is not None
         current_floor = self._current_floor_fixed
@@ -636,9 +646,11 @@ class ElevatorFloorYoloPriorityOpen(Node):
             cv2.line(bgr, (int(split_x), 0), (int(split_x), h - 1), (180, 180, 180), 1)
             ad_l = side["left"].get("arrow_dir")
             ad_r = side["right"].get("arrow_dir")
+            pa = self._priority_side_accum
+            tmo = float(self.priority_open_accum_timeout_sec)
+            tmo_s = f" tmo={tmo:g}s" if tmo > 0.0 else " tmo=off"
             pr = (
-                f" prio={self._priority_streak_count}/{self.priority_open_streak_frames}"
-                f"@{self._priority_streak_side or '-'}"
+                f" prio_acc L={pa['left']} R={pa['right']}/{self.priority_open_accum_frames}{tmo_s}"
                 if self.enable_floor_arrow_priority and not reached
                 else ""
             )
